@@ -104,6 +104,23 @@ test "title, PDFDocEncoding and version round trip through the public reader" {
     assert std.bytes.eq(doc.bytes(), exact.bytes())
 }
 
+test "a long list of sibling bookmarks stays at one nesting level when edited" {
+    let source = open(linked())?
+    defer source.close()
+    let draft = source.draft()?
+    let headings: Vec<Heading> = []
+    for i in 0..100 { headings.push(Heading { title: "Chapter $i", page: .Some(0) }) }
+    draft.set_outline(headings)?
+    let doc = draft.finish()?
+    defer doc.close()
+    let next = doc.draft()?
+    next.set_title("Book")?
+    let result = next.finish()?
+    defer result.close()
+    let list = result.outline()?
+    assert list.len() == 100 && list[99].depth == 0 && list[99].title == "Chapter 99"
+}
+
 test "outline destinations follow the chosen occurrence and survive extraction" {
     let source = open(linked())?
     defer source.close()

@@ -162,6 +162,7 @@ priv fn span_bytes(data: [u8], doc: pdf.Doc, s: pdf.ByteSpan) -> [u8] from { dat
 priv struct Import {
     priv graph: Graph,
     priv ids: Map<pdf.ObjId, u64>,
+    priv pending: Vec<(pdf.ObjId, u64)> = [],
     priv remaining: u64,
 }
 
@@ -180,8 +181,23 @@ priv fn import_node(
     if state.ids.len() >= pdf.MAX_XREF_SIZE { fail limit("PDF graph nodes") }
     let n = add(mut state.graph, .Null)
     state.ids.insert(id, n)
-    if is_ref { state.graph.indirect[n] = 1 }
-    let value: Value = match object {
+    if is_ref {
+        state.graph.indirect[n] = 1
+        // An indirect object starts a new nesting scope. Resolve scalar names here for signature checks.
+        if object is .Array { .. } || object is .Dict { .. } || object is .Stream { .. } {
+            state.pending.push((id, n))
+            return n
+        }
+    }
+    let value = import_value(data, mut doc, mut state, id, depth)?
+    state.graph.nodes[n] = move value
+    n
+}
+
+priv fn import_value(
+    data: [u8], mut doc: pdf.Doc, mut state: Import, id: pdf.ObjId, depth: u64,
+) -> Value fails { Error } {
+    match pdf.arena_get(doc.arena, id) {
         .Bool(flag) => .Scalar(if flag { "true" } else { "false" }),
         .Int(v) => .Scalar("$v"),
         .Real(s) => .Scalar(std.bytes.to_str(span_bytes(data, doc, s)) catch { _ => fail invalid("number") }),
@@ -250,8 +266,6 @@ priv fn import_node(
         },
         _ => fail invalid("invalid object"),
     }
-    state.graph.nodes[n] = move value
-    n
 }
 
 priv fn scan_off_tree_signatures(
@@ -264,6 +278,8 @@ priv fn scan_off_tree_signatures(
 ) fails { Error } {
     if depth > pdf.MAX_DEPTH { fail limit("PDF graph depth") }
     let id = pdf.resolve_obj(data, mut doc, original) catch { e => fail failure(e, .None) }
+    // The outer scan visits every live indirect object separately.
+    if depth > 0 && pdf.arena_get(doc.arena, original) is .Ref { .. } { return }
     if imported.contains(id) || !seen.insert(id) { return }
     if seen.len() > pdf.MAX_XREF_SIZE { fail limit("PDF graph nodes") }
     match pdf.arena_get(doc.arena, id) {
@@ -335,6 +351,10 @@ priv fn import_graph(data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo], versio
         let m = import_node(data, mut doc, mut state, id, 0)?
         if m != 0 { state.graph.indirect[m] = 1 }
         state.graph.info = m
+    }
+    while state.pending.try_pop() is .Some((id, n)) {
+        let value = import_value(data, mut doc, mut state, id, 0)?
+        state.graph.nodes[n] = move value
     }
     for p in index {
         let id = pdf.get_obj(data, mut doc, p.obj_num) catch { e => fail failure(e, .None) }
