@@ -1,0 +1,30 @@
+namespace x.pdf
+
+// shortcut: Blood 0.0.28 caches nulls only inside the xref. Use live refs when pkg/pdf exposes them.
+priv fn object_ids(data: [u8], mut doc: pdf.Doc) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let ids: Vec<pdf.ObjId> = []
+    for i in 1..pdf.MAX_XREF_SIZE {
+        let mark = pdf.arena_mark(doc.arena)
+        let id = pdf.get_obj(data, mut doc, i.to_u32())?
+        if pdf.arena_get(doc.arena, id) is .Null {
+            if pdf.get_obj(data, mut doc, i.to_u32())? != id {
+                pdf.arena_restore(mut doc.arena, mark)
+                break
+            }
+        } else {
+            ids.push(id)
+        }
+    }
+    move ids
+}
+
+// All live objects are already cached. Only the temporary reference and a
+// possible dangling-reference null belong to this lookup.
+priv fn info_object(data: [u8], mut doc: pdf.Doc) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some((num, gen)) = doc.info_ref else { return .None }
+    let mark = pdf.arena_mark(doc.arena)
+    defer pdf.arena_restore(mut doc.arena, mark)
+    let ref = pdf.arena_push(mut doc.arena, .Ref { num, gen })?
+    let id = pdf.resolve_obj(data, mut doc, ref)?
+    if pdf.arena_get(doc.arena, id) is .Null { .None } else { .Some(id) }
+}

@@ -1,0 +1,170 @@
+namespace x.pdf
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub index: i64,
+    pub instance: Option<u64>,
+    pub original: Option<i64>,
+    pub occurrence: u64,
+}
+
+priv struct Slot {
+    priv source: u64,
+    priv instance: Option<u64> = .Some(0),
+    priv original: Option<i64> = .None,
+    priv occurrence: u64,
+    priv page: u64 = 0,
+    priv base: i64,
+    priv turn: i64 = 0,
+    priv revision: u64,
+}
+
+priv struct Work {
+    priv id: u64,
+    priv composed: bool = false,
+    priv next_occurrence: u64,
+    priv destinations: Vec<Destination> = [],
+    priv keep_original: bool,
+    priv graph: Graph,
+    priv order: Vec<Slot>,
+    priv dirty: bool,
+}
+
+pub struct Draft {
+    // Blood lends a mutable slice of the state to one editing handle at a time.
+    priv work: Vec<Work>,
+}
+
+pub struct EditPages {
+    priv work: [Work],
+}
+
+pub struct EditPage {
+    priv work: [Work],
+    priv offset: u64,
+    priv trace: Option<Trace> = .None,
+}
+
+priv fn request(reason: str) -> Error { .Invalid { reason: reason.clone() } }
+
+priv fn can_match_original(order: [Slot], count: u64) -> bool {
+    if order.len() < count { return false }
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let found: u64 = 0
+    for slot in order {
+        if slot.source < count && !seen[slot.source] {
+            seen[slot.source] = true
+            found += 1
+            if found == count { return true }
+        }
+    }
+    found == count
+}
+
+priv fn start(source: Document, move order: Vec<Slot>) -> Draft fails { Error } {
+    let graph = editable(source)?
+    // Removing extra occurrences can restore the original order.
+    let keep_original = can_match_original(order.view_of(), source.index.len())
+    let work = Work {
+        id: std.sync.next_unique_id(), next_occurrence: order.len(),
+        keep_original, graph: move graph, order: move order, dirty: false,
+    }
+    Draft { work: [move work] }
+}
+
+priv fn slot_at(doc: Document, source: u64, occurrence: u64) -> Slot {
+    Slot {
+        source, original: .Some(source.to_i64()), occurrence, base: doc.index[source].inh_rotate ?? 0,
+        revision: std.sync.next_unique_id(),
+    }
+}
+
+pub fn Document.draft(doc: Document) -> Draft fails { Error } {
+    let order: Vec<Slot> = Vec.with_capacity(doc.index.len())
+    for i in 0..doc.index.len() { order.push(slot_at(doc, i, i)) }
+    start(doc, move order)?
+}
+
+pub fn Document.select(doc: Document, indices: [i64]) -> Draft fails { Error } {
+    if indices.len() == 0 { fail request("empty selection") }
+    if indices.len() > pdf.MAX_PAGES { fail limit("selection length") }
+    let order: Vec<Slot> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        let source = position(indices[i], doc.index.len())?
+        order.push(slot_at(doc, source, i))
+    }
+    start(doc, move order)?
+}
+
+pub fn Draft.pages(mut draft: Draft) -> EditPages from { draft } {
+    EditPages { work: draft.work.view_of_mut() }
+}
+
+pub fn Draft.placements(draft: Draft) -> Vec<Placement> {
+    let order = draft.work[0].order.view_of()
+    let out: Vec<Placement> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let slot = order[i]
+        out.push(Placement {
+            index: i.to_i64(), instance: slot.instance, original: slot.original, occurrence: slot.occurrence,
+        })
+    }
+    out
+}
+
+pub fn EditPages.len(p: EditPages) -> u64 { p.work[0].order.len() }
+
+pub fn EditPages.get(mut p: EditPages, index: i64) -> EditPage from { p } fails { Error } {
+    let offset = position(index, p.len())?
+    EditPage { work: p.work, offset }
+}
+
+pub fn EditPages.first(mut p: EditPages) -> EditPage from { p } fails { Error } { p.get(0)? }
+pub fn EditPages.last(mut p: EditPages) -> EditPage from { p } fails { Error } { p.get(-1)? }
+pub fn EditPage.index(p: EditPage) -> i64 { p.offset.to_i64() }
+
+pub fn EditPage.rotate(mut p: EditPage, degrees: i64) fails { Error } {
+    if degrees % 90 != 0 { fail request("rotation must be a multiple of 90") }
+    if degrees % 360 == 0 { return }
+    let previous = p.work[0].order[p.offset].turn
+    p.work[0].order[p.offset].turn = (previous + degrees % 360 + 360) % 360
+    p.work[0].order[p.offset].revision = std.sync.next_unique_id()
+    p.trace = .None
+}
+
+pub fn EditPages.remove(mut p: EditPages, index: i64) fails { Error } {
+    let offset = position(index, p.len())?
+    let _ = p.work[0].order.try_remove(offset)
+    if p.work[0].order.len() < p.work[0].graph.leaves.len() {
+        p.work[0].keep_original = false
+    }
+}
+
+pub fn EditPages.reorder(mut p: EditPages, indices: [i64]) fails { Error } {
+    if indices.len() != p.len() { fail request("incomplete page permutation") }
+    let seen: Vec<bool> = Vec.filled(p.len(), false)
+    let order: Vec<Slot> = Vec.with_capacity(p.len())
+    for i in indices {
+        let offset = position(i, p.len())?
+        if seen[offset] { fail request("duplicate page in permutation") }
+        seen[offset] = true
+        order.push(p.work[0].order[offset].clone())
+    }
+    p.work[0].order = move order
+}
+
+priv fn same_order(work: Work, count: u64) -> bool {
+    if work.order.len() != count { return false }
+    for i in 0..count {
+        if work.order[i].source != i { return false }
+    }
+    true
+}
+
+priv fn unchanged(work: Work, count: u64) -> bool {
+    if !work.keep_original || work.dirty || !same_order(work, count) { return false }
+    for slot in work.order {
+        if slot.turn != 0 || slot.page != 0 { return false }
+    }
+    true
+}

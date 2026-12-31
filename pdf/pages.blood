@@ -1,0 +1,44 @@
+namespace x.pdf
+
+@derive(Copy)
+pub struct Pages {
+    priv doc: view Document,
+}
+
+pub fn Document.pages(doc: view Document) -> Pages from { doc } {
+    Pages { doc }
+}
+
+pub fn Pages.len(pages: Pages) -> u64 {
+    pages.doc.index.len()
+}
+
+pub fn Pages.first(pages: Pages) -> Page fails { Error } {
+    pages.get(0)?
+}
+
+pub fn Pages.last(pages: Pages) -> Page fails { Error } {
+    pages.get(-1)?
+}
+
+priv fn position(index: i64, length: u64) -> u64 fails { Error }
+    requires length <= std.i64.MAX.to_u64()
+    ensures { result => result < length } {
+    let n = length.to_i64()
+    if index < -n || index >= n { fail .BadIndex { index, length } }
+    if index < 0 { (n + index).to_u64() } else { index.to_u64() }
+}
+
+/// Resolve negative indexes from the end. Only the requested page needs geometry.
+pub fn Pages.get(pages: Pages, index: i64) -> Page fails { Error } {
+    let offset = position(index, pages.len())?
+    let info = pages.doc.index[offset]
+    let data = pages.doc.bytes()
+    let result = pages.doc.cache.with(|mut doc: pdf.Doc| -> Result<Page, pdf.Error> {
+        try read_page(data, mut doc, info, offset.to_i64())
+    })
+    match move result {
+        .Ok(page) => move page,
+        .Err(e) => fail failure(e, .Some(offset.to_i64())),
+    }
+}

@@ -1,0 +1,642 @@
+namespace x.pdf
+
+@derive(Eq, Show)
+pub struct Invocation {
+    pub resource: str,
+    pub occurrence: u64,
+    pub marker: str,
+}
+
+@derive(Show)
+pub struct Path {
+    pub calls: Vec<Invocation>,
+    pub marker: str,
+    pub operator: str,
+    priv page: u64,
+    priv revision: u64,
+    priv ordinal: u64,
+}
+
+priv struct PathRow {
+    priv frame: u64,
+    priv marker: str,
+    priv operator: str,
+    priv ordinal: u64,
+}
+
+pub struct Paths {
+    priv chains: Vec<Vec<Invocation>>,
+    priv rows: Vec<PathRow>,
+    priv page: u64,
+    priv revision: u64,
+    priv cursor: u64,
+}
+
+priv fn path_at(paths: Paths, n: u64) -> Path {
+    let row = paths.rows[n]
+    Path {
+        calls: paths.chains[row.frame].clone(),
+        marker: row.marker.clone(),
+        operator: row.operator.clone(),
+        page: paths.page,
+        revision: paths.revision,
+        ordinal: row.ordinal,
+    }
+}
+
+pub fn Paths.len(paths: Paths) -> u64 { paths.rows.len() }
+pub fn Paths.get(paths: Paths, index: i64) -> Path fails { Error } {
+    let n = position(index, paths.len())?
+    path_at(paths, n)
+}
+pub fn Paths.first(paths: Paths) -> Path fails { Error } { paths.get(0)? }
+pub fn Paths.last(paths: Paths) -> Path fails { Error } { paths.get(-1)? }
+pub fn Paths.next(mut paths: Paths) -> Option<Path> {
+    let n = paths.cursor
+    if n == paths.len() { return .None }
+    paths.cursor += 1
+    .Some(path_at(paths, n))
+}
+
+@derive(Copy)
+priv struct Span { priv start: u64, priv end: u64 }
+
+priv const NO_SPAN: Span = Span { start: std.u64.MAX, end: 0 }
+
+@inline(always)
+priv fn has_span(s: Span) -> bool { s.start != std.u64.MAX }
+
+priv struct Target {
+    priv shape: Shape,
+    priv state: u64,
+    priv operator_start: u64,
+    priv frame: u64,
+    priv start: u64,
+    priv end: u64,
+    priv stroke: Span,
+    priv fill: Span,
+    priv width: Span,
+    priv clipped: bool,
+}
+
+priv struct Frame {
+    priv stream: u64,
+    priv resources: u64,
+    priv parent: u64,
+    priv name: str,
+    priv call: Span,
+    priv bytes: Vec<u8>,
+    priv counts: std.BTreeMap<str, u64>,
+    priv lends_resources: bool = false,
+    priv states: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+}
+
+priv struct Trace {
+    priv inspect: bool = false,
+    priv graphics: Graphics = Graphics {},
+    priv optional: u64 = 0,
+    priv calls: Vec<FormCall> = [],
+    priv matrices: Vec<Matrix> = [],
+    priv marks: Vec<Mark> = [],
+    priv active: Vec<u64> = [],
+    priv frames: Vec<Frame>,
+    priv chains: Vec<Vec<Invocation>>,
+    priv path: Vec<Invocation>,
+    priv rows: Vec<PathRow>,
+    priv targets: Vec<Target>,
+    priv dict_cache: std.BTreeMap<u64, Vec<u64>>,
+    priv inf_scratch: std.compress.deflate.InflateScratch,
+    priv remaining: u64,
+    priv visits: u64,
+}
+
+priv fn indexed_lookup(g: Graph, mut cache: std.BTreeMap<u64, Vec<u64>>, dict_id: u64, key: str) -> u64 {
+    if dict_id == 0 { return 0 }
+    let d = dictionary(g, dict_id)
+    let .Dict(entries) = g.nodes[d] else { return 0 }
+    let count = entries.len()
+    if count <= 12 {
+        for e in entries {
+            if e.key == key { return e.value }
+        }
+        return 0
+    }
+    if cache.get_view(d) is .None {
+        let order: Vec<u64> = Vec.with_capacity(count)
+        for i in 0..count { order.push(i) }
+        order.sort_unstable_by { a, b => std.text.cmp(entries[a].key, entries[b].key) }
+        cache.insert(d, move order)
+    }
+    let .Some(order) = cache.get_view(d) else { return 0 }
+    let pos = std.slice.binary_search_by(order.view_of()) { idx =>
+        std.text.cmp(entries[idx].key, key)
+    } catch { NotFound => return 0 }
+    entries[order[pos]].value
+}
+
+priv fn token_name(bytes: [u8], t: Token) -> str fails { Error } {
+    let .Name { has_hash } = t.kind else { fail invalid("expected a resource name") }
+    if !has_hash { return pdf_name(bytes[t.start..t.end]) }
+    let raw = std.bytes.Bytes.new()
+    decode_name_into(bytes, t.start, t.end, mut raw) catch { e => fail failure(e, .None) }
+    pdf_name(raw)
+}
+
+priv fn charge_names(mut trace: Trace, size: u64) fails { Error } {
+    if size > trace.remaining { fail limit("path names") }
+    trace.remaining -= size
+}
+
+priv fn invoke(g: Graph, mut trace: Trace, frame: u64, move key: str, token: Span, marker: str) fails { Error } {
+    let resources = trace.frames[frame].resources
+    let xobjs = indexed_lookup(g, mut trace.dict_cache, resources, "XObject")
+    let target = indexed_lookup(g, mut trace.dict_cache, xobjs, key)
+    if target == 0 { fail invalid("missing XObject") }
+    if !named(g, indexed_lookup(g, mut trace.dict_cache, target, "Subtype"), "Form") { return }
+    let ancestor = frame
+    loop {
+        if trace.frames[ancestor].stream == target { fail request("cyclic Form invocation") }
+        if trace.frames[ancestor].parent == std.u64.MAX { break }
+        ancestor = trace.frames[ancestor].parent
+    }
+    let own = indexed_lookup(g, mut trace.dict_cache, target, "Resources")
+    if own == 0 { trace.frames[frame].lends_resources = true }
+    let child = if own == 0 { resources } else { own }
+    let count = trace.frames[frame].counts.get_cloned(key) ?? 0
+    charge_names(mut trace, key.len() + marker.len() * 2)?
+    trace.frames[frame].counts.insert(key.clone(), count + 1)
+    trace.path.push(Invocation { resource: key.clone(), occurrence: count, marker: marker.clone() })
+    let saved = trace.graphics
+    let optional = trace.optional
+    if trace.inspect {
+        trace.calls.push(FormCall { parent: frame, resource: key.clone(), inherited: own == 0 })
+        if lookup(g, target, "OC") != 0 { trace.optional += 1 }
+        enter_owner(g, target, child, mut trace.graphics, true)?
+    }
+    walk_stream(g, mut trace, target, child, frame, move key, token, marker.clone())?
+    trace.graphics = saved
+    trace.optional = optional
+    let _ = trace.path.try_pop()
+}
+
+// Only names need a token span. Count numeric operands as they arrive.
+priv struct Operands {
+    priv count: u64 = 0,
+    priv start: u64 = 0,
+    priv numeric: bool = true,
+    priv first_name: Option<Token> = .None,
+    priv last_name: Option<Token> = .None,
+    priv last: TokKind = .Eof,
+    priv numeric_prefix: bool = true,
+}
+
+priv struct WalkState {
+    priv state: u64 = 0,
+    priv shape: Shape = Shape {},
+    priv saved: Vec<Graphics> = [],
+    priv markers: Vec<str>,
+    priv operands: Operands = Operands {},
+    priv containers: Vec<TokKind> = [],
+    priv stack: u64 = 0,
+    priv path_start: Option<u64> = .None,
+    priv stroke: Span = NO_SPAN,
+    priv fill: Span = NO_SPAN,
+    priv width: Span = NO_SPAN,
+    priv clipped: bool = false,
+    priv in_text: bool = false,
+}
+
+@inline(always)
+priv fn clear_paint(mut st: WalkState) {
+    st.stroke = NO_SPAN
+    st.fill = NO_SPAN
+    st.width = NO_SPAN
+}
+
+@inline(always)
+priv fn numbers(args: Operands, expected: u64) fails { Error } {
+    if args.count != expected { fail invalid("wrong operand count") }
+    if !args.numeric { fail invalid("expected numeric operand") }
+}
+
+priv fn show_text(mut st: WalkState, count: u64, array: bool) fails { Error } {
+    if !st.in_text { fail invalid("text operator outside BT") }
+    let kind = st.operands.last
+    let valid = if array { kind is .LBracket } else { kind is .LitStr { .. } || kind is .HexStr }
+    if !valid || st.operands.count != count || !st.operands.numeric_prefix {
+        fail invalid("invalid text operands")
+    }
+    clear_paint(mut st)
+}
+
+priv fn record_painted_path(
+    bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, names: u64,
+    op: str, begin: u64, end: u64, st: WalkState,
+) fails { Error } {
+    let marker = st.markers[st.markers.len() - 1]
+    if trace.rows.len() >= 500_000 || trace.path.len() > trace.visits { fail limit("painted paths") }
+    trace.visits -= trace.path.len()
+    charge_names(mut trace, names + marker.len())?
+    // A surrounding save/restore pair makes an in-place color change local.
+    let next = peek_token(bytes, lex) catch { e => fail failure(e, .None) }
+    let isolated = st.stack > 0 && next.kind is .Kw && tok_eq(bytes, next, "Q")
+    if trace.inspect { trace.matrices.push(trace.graphics.matrix) }
+    trace.rows.push(PathRow {
+        frame, marker: marker.clone(), operator: op.clone(), ordinal: trace.targets.len(),
+    })
+    trace.targets.push(Target {
+        shape: st.shape, state: st.state, operator_start: end - op.len(),
+        frame, start: begin, end, clipped: st.clipped,
+        stroke: if isolated { st.stroke } else { NO_SPAN },
+        fill: if isolated { st.fill } else { NO_SPAN },
+        width: if isolated { st.width } else { NO_SPAN },
+    })
+}
+
+priv fn paint_op(
+    bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, names: u64,
+    op: str, end: u64, mut st: WalkState,
+) fails { Error } {
+    if st.in_text { fail invalid("drawing operator inside text object") }
+    numbers(st.operands, 0)?
+    if st.path_start is .Some(b) && op != "n" {
+        record_painted_path(bytes, lex, mut trace, frame, names, op, b, end, st)?
+    }
+    st.path_start = .None
+    st.shape = Shape {}
+    st.clipped = false
+    clear_paint(mut st)
+}
+
+priv fn step_operator(
+    g: Graph, bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, states: u64,
+    names: u64, raw: [u8], t: Token, mut st: WalkState,
+) fails { Error } {
+    let n = st.operands.count
+    let start = if n > 0 { st.operands.start } else { t.tok_start }
+    let span = Span { start, end: t.tok_end }
+    let rlen = raw.len()
+    // Verify ASCII before dispatching.
+    if rlen == 1 {
+        let b0 = raw[0]
+        if b0 >= 128 { fail invalid("invalid operator") }
+        // Stage 1: valid regardless of clip or path state.
+        match b0 {
+            '{' | '}' => { fail invalid("unexpected brace in content stream") },
+            '\'' | '"' => {
+                show_text(mut st, if b0 == '"' { 3u64 } else { 1u64 }, false)?
+                return
+            },
+            'S' => { paint_op(bytes, lex, mut trace, frame, names, "S", t.tok_end, mut st)?; return },
+            's' => { paint_op(bytes, lex, mut trace, frame, names, "s", t.tok_end, mut st)?; return },
+            'f' => { paint_op(bytes, lex, mut trace, frame, names, "f", t.tok_end, mut st)?; return },
+            'F' => { paint_op(bytes, lex, mut trace, frame, names, "F", t.tok_end, mut st)?; return },
+            'B' => { paint_op(bytes, lex, mut trace, frame, names, "B", t.tok_end, mut st)?; return },
+            'b' => { paint_op(bytes, lex, mut trace, frame, names, "b", t.tok_end, mut st)?; return },
+            'n' => { paint_op(bytes, lex, mut trace, frame, names, "n", t.tok_end, mut st)?; return },
+            _ => {},
+        }
+        if st.clipped { fail invalid("expected paint after clip") }
+        // Stage 2: path construction and clipping.
+        match b0 {
+            'm' => {
+                if st.in_text { fail invalid("drawing operator inside text object") }
+                numbers(st.operands, 2)?
+                if trace.inspect { subpath(mut st.shape, false) }
+                if st.path_start is .None { st.path_start = .Some(start) }
+                return
+            },
+            'l' | 'c' | 'v' | 'y' | 'h' => {
+                if st.in_text { fail invalid("drawing operator inside text object") }
+                if st.path_start is .None { fail invalid("missing current point") }
+                let count: u64 = if b0 == 'l' { 2 } else if b0 == 'c' { 6 } else if b0 == 'h' { 0 } else { 4 }
+                numbers(st.operands, count)?
+                if trace.inspect {
+                    st.shape.drawn = true
+                    st.shape.closed = b0 == 'h'
+                }
+                return
+            },
+            'W' => {
+                if st.in_text { fail invalid("drawing operator inside text object") }
+                if st.path_start is .None { fail invalid("missing path for clip") }
+                numbers(st.operands, 0)?
+                st.clipped = true
+                return
+            },
+            _ => {},
+        }
+        if st.path_start is .Some(_) { fail invalid("interrupted path") }
+        // Stage 3: graphics state.
+        match b0 {
+            'q' => {
+                numbers(st.operands, 0)?
+                st.stack += 1
+                if trace.inspect {
+                    if st.stack > 1024 { fail limit("graphics stack") }
+                    st.saved.push(trace.graphics)
+                }
+                clear_paint(mut st)
+            },
+            'Q' => {
+                numbers(st.operands, 0)?
+                if st.stack == 0 { fail invalid("unmatched Q") }
+                st.stack -= 1
+                if trace.inspect {
+                    let .Some(saved) = st.saved.try_pop() else { fail invalid("unmatched Q") }
+                    trace.graphics = saved
+                    if trace.active.len() > 0 {
+                        let i = trace.active[trace.active.len() - 1]
+                        if trace.marks[i].frame == frame && st.stack < trace.marks[i].depth {
+                            trace.marks[i].balanced = false
+                        }
+                    }
+                }
+                clear_paint(mut st)
+            },
+            'G' => {
+                numbers(st.operands, 1)?
+                if !st.in_text { st.stroke = span }
+            },
+            'K' => {
+                numbers(st.operands, 4)?
+                if !st.in_text { st.stroke = span }
+            },
+            'g' => {
+                numbers(st.operands, 1)?
+                if !st.in_text { st.fill = span }
+            },
+            'k' => {
+                numbers(st.operands, 4)?
+                if !st.in_text { st.fill = span }
+            },
+            'w' => {
+                numbers(st.operands, 1)?
+                if !st.in_text { st.width = span }
+            },
+            _ => {},
+        }
+        return
+    }
+    if rlen == 2 {
+        let b0 = raw[0]
+        let b1 = raw[1]
+        if b0 >= 128 || b1 >= 128 { fail invalid("invalid operator") }
+        // Stage 1: valid regardless of clip or path state.
+        if b0 == 'B' && b1 == 'T' {
+            numbers(st.operands, 0)?
+            if st.path_start is .Some(_) { fail invalid("interrupted path") }
+            if st.in_text { fail invalid("nested BT") }
+            st.in_text = true
+            clear_paint(mut st)
+            return
+        }
+        if b0 == 'E' && b1 == 'T' {
+            numbers(st.operands, 0)?
+            if !st.in_text { fail invalid("unmatched ET") }
+            st.in_text = false
+            clear_paint(mut st)
+            return
+        }
+        if b0 == 'T' && (b1 == 'j' || b1 == 'J') {
+            show_text(mut st, 1, b1 == 'J')?
+            return
+        }
+        if b1 == '*' {
+            if b0 == 'f' { paint_op(bytes, lex, mut trace, frame, names, "f*", t.tok_end, mut st)?; return }
+            if b0 == 'B' { paint_op(bytes, lex, mut trace, frame, names, "B*", t.tok_end, mut st)?; return }
+            if b0 == 'b' { paint_op(bytes, lex, mut trace, frame, names, "b*", t.tok_end, mut st)?; return }
+        }
+        if st.clipped { fail invalid("expected paint after clip") }
+        // Stage 2: path construction and clipping.
+        if b0 == 'r' && b1 == 'e' {
+            if st.in_text { fail invalid("drawing operator inside text object") }
+            numbers(st.operands, 4)?
+            if trace.inspect { subpath(mut st.shape, true) }
+            if st.path_start is .None { st.path_start = .Some(start) }
+            return
+        }
+        if b0 == 'W' && b1 == '*' {
+            if st.in_text { fail invalid("drawing operator inside text object") }
+            if st.path_start is .None { fail invalid("missing path for clip") }
+            numbers(st.operands, 0)?
+            st.clipped = true
+            return
+        }
+        if st.path_start is .Some(_) { fail invalid("interrupted path") }
+        // Stage 3: graphics state and invocations.
+        if b0 == 'R' && b1 == 'G' {
+            numbers(st.operands, 3)?
+            if !st.in_text { st.stroke = span }
+        } else if b0 == 'r' && b1 == 'g' {
+            numbers(st.operands, 3)?
+            if !st.in_text { st.fill = span }
+        } else if b0 == 'c' && b1 == 'm' {
+            numbers(st.operands, 6)?
+            if trace.inspect { trace.graphics.matrix = concatenate(trace.graphics.matrix, bytes, start, t.tok_start)? }
+        } else if b0 == 'g' && b1 == 's' {
+            if n != 1 { fail invalid("invalid gs") }
+            let .Some(state_name) = st.operands.last_name else { fail invalid("expected a graphics state name") }
+            let key = token_name(bytes, state_name)?
+            let state = indexed_lookup(g, mut trace.dict_cache, states, key)
+            if !(g.nodes[state] is .Dict(_)) { fail invalid("missing graphics state") }
+            if trace.inspect {
+                st.state = state
+                let uses = trace.frames[frame].states.get_cloned(state) ?? 0
+                trace.frames[frame].states.insert(state, uses + 1)
+                graphics_state(g, state, mut trace.graphics)?
+            }
+            if indexed_lookup(g, mut trace.dict_cache, state, "LW") != 0 { st.width = NO_SPAN }
+        } else if b0 == 'B' && b1 == 'I' {
+            fail unsupported("inline image in edited scope")
+        } else if b0 == 'D' && b1 == 'o' {
+            if st.in_text { fail invalid("drawing operator inside text object") }
+            clear_paint(mut st)
+            if n != 1 { fail invalid("invalid Do") }
+            let .Some(resource) = st.operands.last_name else { fail invalid("expected a resource name") }
+            let key = token_name(bytes, resource)?
+            let token = Span { start, end: resource.tok_end }
+            invoke(g, mut trace, frame, move key, token, st.markers[st.markers.len() - 1])?
+        } else if (b0 == 's' && b1 == 'h') || (b0 == 'C' && b1 == 'S') || (b0 == 'S' && b1 == 'C') ||
+            (b0 == 'c' && b1 == 's') || (b0 == 's' && b1 == 'c') {
+            clear_paint(mut st)
+        }
+        return
+    }
+    if rlen == 3 {
+        let b0 = raw[0]
+        let b1 = raw[1]
+        let b2 = raw[2]
+        if b0 >= 128 || b1 >= 128 || b2 >= 128 { fail invalid("invalid operator") }
+        if st.clipped { fail invalid("expected paint after clip") }
+        if st.path_start is .Some(_) { fail invalid("interrupted path") }
+        if b0 == 'B' && b1 == 'M' && b2 == 'C' {
+            if st.markers.len() > pdf.MAX_DEPTH { fail limit("marked content") }
+            if n != 1 { fail invalid("invalid BMC") }
+            let .Some(tag) = st.operands.first_name else { fail invalid("expected a marked-content tag") }
+            st.markers.push(token_name(bytes, tag)?)
+            if trace.inspect { begin_mark(g, mut trace, frame, token_name(bytes, tag)?, "", t.tok_end, st)? }
+        } else if b0 == 'B' && b1 == 'D' && b2 == 'C' {
+            if st.markers.len() > pdf.MAX_DEPTH { fail limit("marked content") }
+            if n != 2 { fail invalid("invalid BDC") }
+            let .Some(tag) = st.operands.first_name else { fail invalid("expected a marked-content tag") }
+            if st.operands.last_name is .Some(prop) {
+                st.markers.push(token_name(bytes, prop)?)
+            } else if st.operands.last is .LDict {
+                let outer = st.markers[st.markers.len() - 1]
+                let mark = if outer.len() > 0 { outer.clone() } else { token_name(bytes, tag)? }
+                st.markers.push(move mark)
+            } else {
+                fail invalid("invalid BDC")
+            }
+            if trace.inspect {
+                let property = if st.operands.last_name is .Some(prop) { token_name(bytes, prop)? } else { "" }
+                begin_mark(g, mut trace, frame, token_name(bytes, tag)?, move property, t.tok_end, st)?
+            }
+        } else if b0 == 'E' && b1 == 'M' && b2 == 'C' {
+            numbers(st.operands, 0)?
+            if st.markers.len() <= 1 { fail invalid("unmatched EMC") }
+            if trace.inspect { end_mark(mut trace, t.tok_start, st)? }
+            let _ = st.markers.try_pop()
+        } else if (b0 == 'S' && b1 == 'C' && b2 == 'N') || (b0 == 's' && b1 == 'c' && b2 == 'n') {
+            clear_paint(mut st)
+        }
+        return
+    }
+    if !std.bytes.is_ascii(raw) { fail invalid("invalid operator") }
+    if st.clipped { fail invalid("expected paint after clip") }
+    if st.path_start is .Some(_) { fail invalid("interrupted path") }
+}
+
+priv fn walk_bytes(
+    g: Graph, mut trace: Trace, stream_id: u64, resources: u64, parent: u64, move name: str, call: Span,
+    move outer_marker: str, move bytes: Vec<u8>, vectors_only: bool = false,
+) fails { Error } {
+    let frame = trace.frames.len()
+    trace.frames.push(Frame {
+        stream: stream_id, resources, parent, name: move name, call, bytes: [], counts: std.BTreeMap.new(),
+    })
+    trace.chains.push(trace.path.clone())
+    // Each path shares its frame's call chain.
+    let names = 0u64
+    for inv in trace.path { names += inv.resource.len() + inv.marker.len() }
+    let states = indexed_lookup(g, mut trace.dict_cache, resources, "ExtGState")
+    let lex = new_lexer(0, bytes.len())
+    let st = WalkState { markers: [move outer_marker] }
+    loop {
+        if trace.visits == 0 { fail limit("content tokens") }
+        trace.visits -= 1
+        let t = next_token(bytes, mut lex) catch { e => fail failure(e, .None) }
+        if t.kind is .Eof { break }
+        if vectors_only { vector_token(bytes, t)? }
+        if t.kind is .RBracket || t.kind is .RDict {
+            let .Some(end) = st.containers.try_pop() else { fail invalid("unmatched content delimiter") }
+            if t.kind != end { fail invalid("mismatched content delimiter") }
+            continue
+        }
+        let nested = st.containers.len() > 0
+        if t.kind is .LBracket || t.kind is .LDict {
+            if st.containers.len() >= pdf.MAX_DEPTH { fail limit("content nesting") }
+            st.containers.push(if t.kind is .LBracket { .RBracket } else { .RDict })
+        }
+        if nested { continue }
+        if !(t.kind is .Kw) {
+            if st.operands.count >= 256 { fail limit("content operands") }
+            if st.operands.count == 0 {
+                st.operands.start = t.tok_start
+                st.operands.first_name = if t.kind is .Name { .. } { .Some(t) } else { .None }
+            }
+            st.operands.count += 1
+            st.operands.numeric_prefix = st.operands.numeric
+            if !(t.kind is .Int(_)) && !(t.kind is .Real) { st.operands.numeric = false }
+            st.operands.last_name = if t.kind is .Name { .. } { .Some(t) } else { .None }
+            st.operands.last = t.kind
+            continue
+        }
+        if !vectors_only && tok_eq(bytes, t, "BI") {
+            numbers(st.operands, 0)?
+            if st.in_text || st.path_start is .Some(_) { fail invalid("misplaced inline image") }
+            skip_image(bytes, mut lex)?
+            clear_paint(mut st)
+        } else {
+            step_operator(g, bytes, lex, mut trace, frame, states, names, bytes[t.start..t.end], t, mut st)?
+        }
+        st.operands = Operands {}
+    }
+    if st.path_start is .Some(_) || st.clipped || st.in_text || st.containers.len() != 0 ||
+        st.markers.len() != 1 || st.stack != 0 || st.operands.count != 0 {
+        fail invalid("unbalanced drawing")
+    }
+    trace.frames[frame].bytes = move bytes
+}
+
+priv fn walk_stream(
+    g: Graph, mut trace: Trace, stream_id: u64, resources: u64, parent: u64, move name: str, call: Span,
+    move outer_marker: str,
+) fails { Error } {
+    if trace.path.len() > pdf.MAX_DEPTH || trace.frames.len() >= 65_536 { fail limit("Form traversal") }
+    let bytes = decoded_with(g, stream_id, trace.remaining, mut trace.inf_scratch)?
+    trace.remaining -= bytes.len()
+    walk_bytes(g, mut trace, stream_id, resources, parent, move name, call, move outer_marker, move bytes)?
+}
+
+priv fn empty_trace() -> Trace {
+    Trace {
+        frames: Vec.with_capacity(64), chains: Vec.with_capacity(64), path: [],
+        rows: Vec.with_capacity(256), targets: Vec.with_capacity(256),
+        dict_cache: std.BTreeMap.new(),
+        inf_scratch: std.compress.deflate.InflateScratch.new(),
+        remaining: pdf.MAX_STREAM_DECODE, visits: 8_388_608,
+    }
+}
+
+priv fn trace_page(g: Graph, slot: Slot, inspect: bool = false) -> Trace fails { Error } {
+    let leaf = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
+    let resources = inherited(g, leaf, "Resources")?
+    let contents = lookup(g, leaf, "Contents")
+    let trace = empty_trace()
+    if inspect {
+        trace.inspect = true
+        trace.calls.push(FormCall { parent: 0, resource: "", inherited: false })
+        enter_owner(g, leaf, resources, mut trace.graphics, false)?
+    }
+    if contents != 0 {
+        let span = Span { start: 0, end: 0 }
+        if g.nodes[contents] is .List(ids) {
+            if ids.len() == 1 {
+                walk_stream(g, mut trace, ids[0], resources, std.u64.MAX, "", span, "")?
+            } else if ids.len() > 1 {
+                let combined: Vec<u8> = []
+                for i in 0..ids.len() {
+                    if trace.visits == 0 { fail limit("content streams") }
+                    trace.visits -= 1
+                    if i > 0 {
+                        if trace.remaining == 0 { fail limit("decoded bytes") }
+                        trace.remaining -= 1
+                        combined.push('\n')
+                    }
+                    let chunk = decoded_with(g, ids[i], trace.remaining, mut trace.inf_scratch)?
+                    trace.remaining -= chunk.len()
+                    combined.append_move(move chunk)
+                }
+                walk_bytes(g, mut trace, 0, resources, std.u64.MAX, "", span, "", move combined)?
+            }
+        } else {
+            walk_stream(g, mut trace, contents, resources, std.u64.MAX, "", span, "")?
+        }
+    }
+    move trace
+}
+
+pub fn EditPage.paths(mut page: EditPage) -> Paths fails { Error } {
+    let slot = page.work[0].order[page.offset]
+    let trace = trace_page(page.work[0].graph, slot) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let chains = std.mem.take(mut trace.chains)
+    let rows = std.mem.take(mut trace.rows)
+    // Keep spans and decoded bytes only for the lifetime of this edit handle.
+    page.trace = .Some(move trace)
+    Paths {
+        chains: move chains, rows: move rows,
+        page: slot.occurrence, revision: slot.revision, cursor: 0,
+    }
+}

@@ -1,0 +1,496 @@
+namespace x.pdf
+
+priv struct FileEntry {
+    priv key: str,
+    priv spec: pdf.ObjId,
+}
+
+pub struct Attachments {
+    priv doc: view Document,
+    priv entries: Vec<FileEntry>,
+}
+
+pub struct EditAttachments {
+    priv work: [Work],
+}
+
+priv const MAX_FILE_VISITS: u64 = 65_536
+
+priv fn file_nodes(data: [u8], mut doc: pdf.Doc) -> Vec<FileEntry> fails { Error } {
+    let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    let .Some(names) = strict_doc_entry(data, mut doc, root, "Names")? else { return [] }
+    if !(pdf.arena_get(doc.arena, names) is .Dict { .. }) { fail invalid("catalog name dictionary") }
+    let .Some(tree) = strict_doc_entry(data, mut doc, names, "EmbeddedFiles")? else { return [] }
+    let entries: Vec<FileEntry> = []
+    let pending: Vec<(pdf.ObjId, u64)> = [(tree, 0)]
+    let seen: Set<pdf.ObjId> = Set.new()
+    let remaining = MAX_FILE_VISITS - 1
+    while pending.try_pop() is .Some((node, depth)) {
+        if depth > 32 { fail limit("embedded file tree depth") }
+        if !seen.insert(node) { fail invalid("repeated embedded file node") }
+        if !(pdf.arena_get(doc.arena, node) is .Dict { .. }) { fail invalid("embedded file tree") }
+        let list = strict_doc_entry(data, mut doc, node, "Names")?
+        if strict_doc_entry(data, mut doc, node, "Kids")? is .Some(kids) {
+            if list is .Some(_) { fail invalid("embedded file node has both Kids and Names") }
+            let .Array { start, len } = pdf.arena_get(doc.arena, kids) else { fail invalid("embedded file children") }
+            if len.to_u64() > remaining { fail limit("embedded file tree") }
+            remaining -= len.to_u64()
+            for i in 0..len.to_u64() {
+                let child = doc.arena.items()[start.to_u64() + len.to_u64() - i - 1]
+                let id = pdf.resolve_obj(data, mut doc, child) catch { e => fail failure(e, .None) }
+                pending.push((id, depth + 1))
+            }
+            continue
+        }
+        let .Some(id) = list else { fail invalid("embedded file pairs") }
+        let .Array { start, len } = pdf.arena_get(doc.arena, id) else { fail invalid("embedded file pairs") }
+        if len % 2 != 0 { fail invalid("embedded file pairs") }
+        let count = len.to_u64() / 2
+        if count > remaining { fail limit("embedded file tree") }
+        remaining -= count
+        for i in 0..count {
+            let at = start.to_u64() + i * 2
+            let key_ref = doc.arena.items()[at]
+            let spec_ref = doc.arena.items()[at + 1]
+            let key_id = pdf.resolve_obj(data, mut doc, key_ref) catch { e => fail failure(e, .None) }
+            let .Str(span) = pdf.arena_get(doc.arena, key_id) else { fail invalid("embedded file name") }
+            let key = std.bytes.to_str_ascii(span_bytes(data, doc, span)) catch {
+                _ => fail unsupported("non-ASCII embedded file key")
+            }
+            if entries.len() > 0 && key <= entries[entries.len() - 1].key {
+                fail invalid("duplicate or unordered embedded file keys")
+            }
+            let spec = pdf.resolve_obj(data, mut doc, spec_ref) catch { e => fail failure(e, .None) }
+            if !(pdf.arena_get(doc.arena, spec) is .Dict { .. }) { fail invalid("embedded file specification") }
+            entries.push(FileEntry { key: move key, spec })
+        }
+    }
+    move entries
+}
+
+pub fn Document.attachments(doc: view Document) -> Attachments from { doc } fails { Error } {
+    let data = doc.bytes()
+    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Vec<FileEntry>, Error> {
+        try file_nodes(data, mut reader)
+    })
+    match move result {
+        .Ok(entries) => Attachments { doc, entries: move entries },
+        .Err(e) => fail move e,
+    }
+}
+
+pub fn Draft.attachments(mut draft: Draft) -> EditAttachments from { draft } {
+    EditAttachments { work: draft.work.view_of_mut() }
+}
+
+priv fn file_spec(files: Attachments, name: str) -> pdf.ObjId fails { Error } {
+    let i = std.slice.binary_search_by(files.entries.view_of()) { entry => std.text.cmp(entry.key, name) } catch {
+        NotFound => fail .Missing { name: name.clone() }
+    }
+    files.entries[i].spec
+}
+
+priv fn doc_stream(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId) -> (pdf.ObjId, bool) fails { Error } {
+    let .Some(ef) = strict_doc_entry(data, mut doc, spec, "EF")? else { fail invalid("embedded file stream") }
+    if !(pdf.arena_get(doc.arena, ef) is .Dict { .. }) { fail invalid("embedded file stream") }
+    for alt in ["DOS", "Mac", "Unix"] {
+        if strict_doc_entry(data, mut doc, ef, alt)? is .Some(_) {
+            fail unsupported("alternate file streams")
+        }
+    }
+    let f = strict_doc_entry(data, mut doc, ef, "F")?
+    let uf = strict_doc_entry(data, mut doc, ef, "UF")?
+    let stream_id = match (f, uf) {
+        (.Some(a), .Some(b)) => {
+            if a != b { fail unsupported("alternate file streams") }
+            a
+        },
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        (.None, .None) => fail invalid("embedded file stream"),
+    }
+    (stream_id, f is .Some(_) && uf is .Some(_))
+}
+
+/// File specification names can differ from the key in the name tree.
+pub struct FileNames {
+    pub file: Option<str>,
+    pub unicode: Option<str>,
+}
+
+priv fn spec_name(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId, key: [u8]) -> Option<str> fails { Error } {
+    let .Some(id) = strict_doc_entry(data, mut doc, spec, key)? else { return .None }
+    let .Str(span) = pdf.arena_get(doc.arena, id) else { fail invalid("file specification name") }
+    .Some(pdf_text(span_bytes(data, doc, span))?)
+}
+
+priv fn spec_names(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId) -> FileNames fails { Error } {
+    let file = spec_name(data, mut doc, spec, "F")?
+    let unicode = spec_name(data, mut doc, spec, "UF")?
+    FileNames { file: move file, unicode: move unicode }
+}
+
+pub fn Attachments.file_names(files: Attachments, name: str) -> FileNames fails { Error } {
+    let spec = file_spec(files, name)?
+    let data = files.doc.bytes()
+    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<FileNames, Error> {
+        try spec_names(data, mut doc, spec)
+    })
+    match move result {
+        .Ok(names) => move names,
+        .Err(e) => fail move e,
+    }
+}
+
+pub struct EmbeddedFile {
+    pub media_type: Option<str>,
+    pub paired: bool,
+}
+
+priv fn stream_info(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId) -> EmbeddedFile fails { Error } {
+    let (id, paired) = doc_stream(data, mut doc, spec)?
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, id) else { fail invalid("embedded file stream") }
+    let media_type: Option<str> = .None
+    if strict_doc_entry(data, mut doc, dict, "Subtype")? is .Some(subtype) {
+        let .Name(span) = pdf.arena_get(doc.arena, subtype) else { fail invalid("embedded file subtype") }
+        let mime = std.bytes.to_str_ascii(span_bytes(data, doc, span)) catch {
+            _ => fail invalid("embedded file subtype")
+        }
+        media_type = .Some(move mime)
+    }
+    EmbeddedFile { media_type: move media_type, paired }
+}
+
+pub fn Attachments.info(files: Attachments, name: str) -> EmbeddedFile fails { Error } {
+    let spec = file_spec(files, name)?
+    let data = files.doc.bytes()
+    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<EmbeddedFile, Error> {
+        try stream_info(data, mut doc, spec)
+    })
+    match move result {
+        .Ok(info) => move info,
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn doc_read_attachment(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId, budget: u64) -> Vec<u8> fails { Error } {
+    let (stream_id, _) = doc_stream(data, mut doc, spec)?
+    let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, stream_id) else {
+        fail invalid("embedded file stream")
+    }
+    if strict_doc_entry(data, mut doc, dict, "F")? is .Some(_) {
+        fail unsupported("external stream data")
+    }
+    let raw = data[data_start..data_start + data_len]
+    let filter_opt = strict_doc_entry(data, mut doc, dict, "Filter")?
+    let parms_opt = strict_doc_entry(data, mut doc, dict, "DecodeParms")?
+    let (filter_id, parm_id): (Option<pdf.ObjId>, Option<pdf.ObjId>) = match filter_opt {
+        .None => (.None, .None),
+        .Some(fid) => match pdf.arena_get(doc.arena, fid) {
+            .Array { len: 0, .. } => (.None, .None),
+            .Array { start: fs, len: 1 } => {
+                let item = doc.arena.items()[fs.to_u64()]
+                let r = pdf.resolve_obj(data, mut doc, item) catch { e => fail failure(e, .None) }
+                let p: Option<pdf.ObjId> = match parms_opt {
+                    .None => .None,
+                    .Some(pid) => match pdf.arena_get(doc.arena, pid) {
+                        .Array { len: 0, .. } => .None,
+                        .Array { start: ps, len: 1 } => {
+                            let pitem = doc.arena.items()[ps.to_u64()]
+                            let pr = pdf.resolve_obj(data, mut doc, pitem) catch { e => fail failure(e, .None) }
+                            if pdf.arena_get(doc.arena, pr) is .Null { .None } else { .Some(pr) }
+                        },
+                        .Array { .. } => fail invalid("invalid DecodeParms"),
+                        _ => .Some(pid),
+                    },
+                }
+                (.Some(r), p)
+            },
+            .Array { .. } => fail unsupported("stream filter or predictor"),
+            _ => (.Some(fid), parms_opt),
+        },
+    }
+    match filter_id {
+        .None => {
+            if raw.len() > budget { fail limit("decoded bytes") }
+            raw.to_vec()
+        },
+        .Some(fid) => {
+            let objstm = doc.objstm_pool.view_of()
+            if !pdf.obj_is_name(data, doc.arena, objstm, fid, "FlateDecode") &&
+                !pdf.obj_is_name(data, doc.arena, objstm, fid, "Fl") {
+                fail unsupported("stream filter or predictor")
+            }
+            if parm_id is .Some(pid) {
+                if !(pdf.arena_get(doc.arena, pid) is .Dict { .. }) { fail invalid("invalid DecodeParms") }
+                if strict_doc_entry(data, mut doc, pid, "Predictor")? is .Some(pred) {
+                    if !(pdf.arena_get(doc.arena, pred) is .Int(1)) {
+                        fail unsupported("stream filter or predictor")
+                    }
+                }
+            }
+            inflate_flate(raw, budget)?
+        },
+    }
+}
+
+pub fn Attachments.names(files: Attachments) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(files.entries.len())
+    for entry in files.entries { names.push(entry.key.clone()) }
+    names
+}
+
+pub fn Attachments.get(files: Attachments, name: str, max_bytes: u64 = pdf.MAX_STREAM_DECODE) -> std.bytes.Bytes fails { Error } {
+    let spec = file_spec(files, name)?
+    let budget = std.num.min<u64>(max_bytes, pdf.MAX_STREAM_DECODE)
+    let data = files.doc.bytes()
+    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<Vec<u8>, Error> {
+        try doc_read_attachment(data, mut doc, spec, budget)
+    })
+    match move result {
+        .Ok(bytes) => std.bytes.Bytes.from_vec(move bytes),
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn file_key(g: Graph, id: u64) -> str fails { Error } {
+    let .Text(bytes) = g.nodes[id] else { fail invalid("embedded file name") }
+    std.bytes.to_str_ascii(bytes) catch { _ => fail unsupported("non-ASCII embedded file key") }
+}
+
+priv fn directory(g: Graph) -> Vec<u64> fails { Error } {
+    let names = lookup(g, g.root, "Names")
+    if names == 0 { return [] }
+    expect_dict(g, names, "catalog name dictionary")?
+    let tree = lookup(g, names, "EmbeddedFiles")
+    if tree == 0 { return [] }
+    let pending: Vec<(u64, u64)> = [(tree, 0)]
+    let seen: Set<u64> = Set.new()
+    let remaining = MAX_FILE_VISITS - 1
+    let out: Vec<u64> = []
+    let previous = ""
+    while pending.try_pop() is .Some((node, depth)) {
+        if depth > 32 { fail limit("embedded file tree depth") }
+        if !seen.insert(node) { fail invalid("repeated embedded file node") }
+        expect_dict(g, node, "embedded file tree")?
+        let list = lookup(g, node, "Names")
+        let children = lookup(g, node, "Kids")
+        if children != 0 {
+            if list != 0 { fail invalid("embedded file node has both Kids and Names") }
+            let kids = items(g, children)?
+            if kids.len() > remaining { fail limit("embedded file tree") }
+            remaining -= kids.len()
+            for i in 0..kids.len() { pending.push((kids[kids.len() - i - 1], depth + 1)) }
+            continue
+        }
+        let pairs = items(g, list)?
+        if pairs.len() % 2 != 0 { fail invalid("embedded file pairs") }
+        if pairs.len() / 2 > remaining { fail limit("embedded file tree") }
+        remaining -= pairs.len() / 2
+        for i in 0..pairs.len() / 2 {
+            let key = file_key(g, pairs[i * 2])?
+            if out.len() > 0 && key <= previous { fail invalid("duplicate or unordered embedded file keys") }
+            previous = move key
+            expect_dict(g, pairs[i * 2 + 1], "embedded file specification")?
+            out.push(pairs[i * 2])
+            out.push(pairs[i * 2 + 1])
+        }
+    }
+    move out
+}
+
+priv fn file_position(g: Graph, pairs: [u64], name: str) -> u64 fails { Error } {
+    for i in 0..pairs.len() / 2 {
+        if file_key(g, pairs[i * 2])? == name { return i * 2 }
+    }
+    fail .Missing { name: name.clone() }
+}
+
+priv fn payload(g: Graph, spec: u64) -> u64 fails { Error } {
+    expect_dict(g, spec, "embedded file specification")?
+    let ef = lookup(g, spec, "EF")
+    expect_dict(g, ef, "embedded file stream")?
+    if lookup(g, ef, "DOS") != 0 || lookup(g, ef, "Mac") != 0 || lookup(g, ef, "Unix") != 0 {
+        fail unsupported("alternate file streams")
+    }
+    let f = lookup(g, ef, "F")
+    let uf = lookup(g, ef, "UF")
+    if f != 0 && uf != 0 && f != uf { fail unsupported("alternate file streams") }
+    let id = if f != 0 { f } else { uf }
+    if !(g.nodes[id] is .Stream { .. }) { fail invalid("embedded file stream") }
+    id
+}
+
+priv fn set_directory(mut g: Graph, move pairs: Vec<u64>) fails { Error } {
+    let root = g.root
+    let names = lookup(g, root, "Names")
+    if names == 0 {
+        names = add(mut g, .Dict([]))
+        put(mut g, root, "Names", names)?
+    }
+    if pairs.len() == 0 {
+        put(mut g, names, "EmbeddedFiles", 0)?
+        return
+    }
+    let tree = lookup(g, names, "EmbeddedFiles")
+    if tree == 0 {
+        tree = indirect(mut g, .Dict([]))
+        put(mut g, names, "EmbeddedFiles", tree)?
+    }
+    let list = add(mut g, .List(move pairs))
+    put(mut g, tree, "Kids", 0)?
+    put(mut g, tree, "Limits", 0)?
+    put(mut g, tree, "Names", list)?
+}
+
+priv fn insert_file(mut g: Graph, name: str, media_type: str, move bytes: std.bytes.Bytes) fails { Error } {
+    if name.len() == 0 || media_type.len() == 0 { fail request("empty file name or media type") }
+    if !std.bytes.is_ascii(name) { fail unsupported("non-ASCII file name") }
+    if std.bytes.find_byte(media_type, 0, media_type.len(), 0u8) < media_type.len() {
+        fail request("NUL byte in media type")
+    }
+    let pairs = directory(g)?
+    if pairs.len() / 2 >= MAX_FILE_VISITS - 1 { fail limit("embedded file tree") }
+    let at = pairs.len()
+    for i in 0..pairs.len() / 2 {
+        let key = file_key(g, pairs[i * 2])?
+        if key == name { fail request("duplicate embedded file") }
+        if key > name {
+            at = i * 2
+            break
+        }
+    }
+    let dict = add(mut g, .Dict([]))
+    let kind = add(mut g, .Name("EmbeddedFile"))
+    let mime = add(mut g, .Name(pdf_name(media_type)))
+    put(mut g, dict, "Type", kind)?
+    put(mut g, dict, "Subtype", mime)?
+    let id = stream(mut g, dict, bytes.into_vec())?
+    let ef = add(mut g, .Dict([]))
+    put(mut g, ef, "F", id)?
+    put(mut g, ef, "UF", id)?
+    let spec = indirect(mut g, .Dict([]))
+    let key = add(mut g, .Text(std.bytes.of_str(name)))
+    let tag = add(mut g, .Name("Filespec"))
+    put(mut g, spec, "Type", tag)?
+    put(mut g, spec, "F", key)?
+    put(mut g, spec, "UF", key)?
+    put(mut g, spec, "EF", ef)?
+    pairs.insert(at, key) catch { _ => fail invalid("file insertion index") }
+    pairs.insert(at + 1, spec) catch { _ => fail invalid("file insertion index") }
+    set_directory(mut g, move pairs)?
+    if g.major == 1 && g.minor < 7 { g.minor = 7 }
+}
+
+pub fn EditAttachments.add(mut files: EditAttachments, name: str, media_type: str, move bytes: std.bytes.Bytes) fails { Error } {
+    insert_file(mut files.work[0].graph, name, media_type, move bytes)?
+    files.work[0].dirty = true
+    files.work[0].keep_original = false
+}
+
+pub fn EditAttachments.remove(mut files: EditAttachments, name: str) fails { Error } {
+    let pairs = directory(files.work[0].graph)?
+    let index = file_position(files.work[0].graph, pairs, name)?
+    let _ = pairs.try_remove(index + 1)
+    let _ = pairs.try_remove(index)
+    set_directory(mut files.work[0].graph, move pairs)?
+    files.work[0].dirty = true
+    files.work[0].keep_original = false
+}
+
+priv fn replace_file(mut g: Graph, name: str, move bytes: std.bytes.Bytes) fails { Error } {
+    let pairs = directory(g)?
+    let index = file_position(g, pairs, name)?
+    let spec = pairs[index + 1]
+    // Associations point to the file specification, not to a particular name-tree key.
+    for i in 0..pairs.len() / 2 {
+        if i * 2 != index && pairs[i * 2 + 1] == spec { fail unsupported("shared file specification") }
+    }
+    let id = payload(g, spec)?
+    let dict = copy_dict(mut g, id)?
+    let params = lookup(g, dict, "Params")
+    if params != 0 {
+        let updated = copy_dict(mut g, params)?
+        for key in ["Size", "CheckSum", "ModDate"] { put(mut g, updated, key, 0)? }
+        put(mut g, dict, "Params", updated)?
+    }
+    let replacement = stream(mut g, dict, bytes.into_vec())?
+    let old = lookup(g, spec, "EF")
+    let ef = copy_dict(mut g, old)?
+    if lookup(g, ef, "F") != 0 { put(mut g, ef, "F", replacement)? }
+    if lookup(g, ef, "UF") != 0 { put(mut g, ef, "UF", replacement)? }
+    put(mut g, spec, "EF", ef)?
+}
+
+pub fn EditAttachments.replace(mut files: EditAttachments, name: str, move bytes: std.bytes.Bytes) fails { Error } {
+    replace_file(mut files.work[0].graph, name, move bytes)?
+    files.work[0].dirty = true
+    files.work[0].keep_original = false
+}
+
+// Inspect references with the candidate entries omitted. Count every edge, including repeated ones.
+priv fn unused_files(
+    work: Work, candidates: std.BTreeSet<str>, pairs: [u64], budget: u64,
+) -> Vec<u64> fails { Error } {
+    let g = work.graph
+    let names = lookup(g, g.root, "Names")
+    let seen: Set<u64> = Set.new()
+    let named_files: std.BTreeSet<str> = std.BTreeSet.new()
+    let pending: Vec<u64> = [g.root, g.info]
+    for slot in work.order { if slot.page != 0 { pending.push(slot.page) } }
+    for i in 0..pairs.len() / 2 {
+        if !candidates.contains(file_key(g, pairs[i * 2])?) { pending.push(pairs[i * 2 + 1]) }
+    }
+    let remaining = budget
+    while pending.try_pop() is .Some(id) {
+        if remaining == 0 { fail limit("attachment references") }
+        remaining -= 1
+        if id == 0 || !seen.insert(id) { continue }
+        match g.nodes[id] {
+            .Text(bytes) => {
+                if (try pdf_text(bytes)) is .Ok(text) && candidates.contains(text) {
+                    let _ = named_files.insert(text.clone())
+                }
+            },
+            .Alias(node) => { pending.push(node) },
+            .Stream { dict, .. } => { pending.push(dict) },
+            .List(items) => {
+                if items.len() > remaining { fail limit("attachment references") }
+                for item in items { pending.push(item) }
+            },
+            .Dict(entries) => {
+                if entries.len() > remaining { fail limit("attachment references") }
+                for entry in entries {
+                    if id != names || entry.key != "EmbeddedFiles" { pending.push(entry.value) }
+                }
+            },
+            _ => {},
+        }
+        if pending.len() > remaining { fail limit("attachment references") }
+    }
+    let keep: Vec<u64> = []
+    for i in 0..pairs.len() / 2 {
+        let key = pairs[i * 2]
+        let spec = pairs[i * 2 + 1]
+        let name = file_key(g, key)?
+        if !candidates.contains(name) || named_files.contains(name) || seen.contains(spec) || seen.contains(payload(g, spec)?) {
+            keep.push(key)
+            keep.push(spec)
+        }
+    }
+    move keep
+}
+
+/// Remove only entries with no other reference to their name, file specification or payload.
+pub fn EditAttachments.prune(
+    mut files: EditAttachments, candidates: std.BTreeSet<str>, max_references: u64,
+) fails { Error } {
+    if candidates.is_empty() { return }
+    let pairs = directory(files.work[0].graph)?
+    let keep = unused_files(files.work[0], candidates, pairs, max_references)?
+    if keep.len() == pairs.len() { return }
+    set_directory(mut files.work[0].graph, move keep)?
+    files.work[0].dirty = true
+    files.work[0].keep_original = false
+}

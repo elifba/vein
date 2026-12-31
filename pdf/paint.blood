@@ -1,0 +1,378 @@
+namespace x.pdf
+
+@derive(Copy, Eq, Show)
+pub struct RGB {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+priv enum Property { Stroke, Fill, Width, Style(StyleEdit) }
+
+pub struct Paint {
+    priv page: u64,
+    priv revision: u64,
+    priv ordinal: u64,
+    priv property: Property,
+    priv command: str,
+}
+
+priv fn command(path: Path, move property: Property, move text: str) -> Paint {
+    Paint { page: path.page, revision: path.revision, ordinal: path.ordinal, property: move property, command: move text }
+}
+
+priv fn rgb(color: RGB, operator: str) -> str {
+    let r = color.red.to_f64() / 255.0
+    let g = color.green.to_f64() / 255.0
+    let b = color.blue.to_f64() / 255.0
+    "$r $g $b $operator"
+}
+
+priv fn require_stroke(path: Path) fails { Error } {
+    if path.operator == "f" || path.operator == "f*" || path.operator == "F" { fail request("no stroke") }
+}
+
+pub fn Paint.stroke_color(path: Path, color: RGB) -> Paint fails { Error } {
+    require_stroke(path)?
+    command(path, .Stroke, rgb(color, "RG"))
+}
+
+pub fn Paint.fill_color(path: Path, color: RGB) -> Paint fails { Error } {
+    if path.operator == "S" || path.operator == "s" { fail request("no fill") }
+    command(path, .Fill, rgb(color, "rg"))
+}
+
+pub fn Paint.line_width(path: Path, width: f64) -> Paint fails { Error } {
+    require_stroke(path)?
+    if !width.is_finite() || width < 0.0 { fail request("invalid line width") }
+    let text = decimal(width)?
+    command(path, .Width, "$text w")
+}
+
+priv fn decimal(width: f64) -> str fails { Error } {
+    if !width.is_finite() { fail request("nonfinite coordinate") }
+    let value = if width == 0.0 { 0.0 } else { width }
+    let text = "$value"
+    if std.bytes.find_byte(text, 0, text.len(), 'e') < text.len() {
+        if value.abs() >= 1.0 { fail unsupported("exponential PDF number") }
+        let fixed = ""
+        std.text.push_f64_trimmed(mut fixed, value, 18)
+        if fixed == "0" || fixed == "-0" { fail unsupported("PDF number underflow") }
+        text = move fixed
+    }
+    text
+}
+
+priv struct Patch {
+    priv span: Span,
+    priv text: str,
+}
+
+priv struct Revision {
+    priv patches: Vec<Patch>,
+    priv resources: u64,
+    priv children: Vec<(u64, u64)> = [],
+    priv styles: Vec<u64> = [],
+}
+
+priv fn splice(bytes: [u8], mut patches: Vec<Patch>) -> Vec<u8> fails { Error } {
+    patches.sort_by_key { change => change.span.start }
+    let extra: u64 = 0
+    for change in patches {
+        let removed = change.span.end - change.span.start
+        if change.text.len() > removed {
+            extra = std.u64.saturating_add(extra, change.text.len() - removed)
+        }
+    }
+    let cap = std.num.min<u64>(std.u64.saturating_add(bytes.len(), extra), pdf.MAX_STREAM_DECODE)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let cursor: u64 = 0
+    for change in patches {
+        let span = change.span
+        if span.start < cursor || span.end > bytes.len() { fail request("overlapping edits") }
+        out.push_bytes(bytes[cursor..span.start])
+        out.push_str(change.text)
+        cursor = span.end
+    }
+    out.push_bytes(bytes[cursor..bytes.len()])
+    out.into_vec()
+}
+
+priv fn edit_resources(mut g: Graph, frame: Frame, mut revision: Revision, key: str) -> u64 fails { Error } {
+    if revision.resources == 0 {
+        revision.resources = copy_dict_or_empty(mut g, frame.resources)?
+    }
+    let source = lookup(g, revision.resources, key)
+    let copy = copy_dict_or_empty(mut g, source)?
+    put(mut g, revision.resources, key, copy)?
+    copy
+}
+
+priv fn unused_name(g: Graph, objects: u64, prefix: str, id: u64) -> str {
+    let name = "$prefix$id"
+    if lookup(g, objects, name) == 0 { return move name }
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    if g.nodes[dictionary(g, objects)] is .Dict(entries) {
+        for e in entries { let _ = taken.insert(e.key.clone()) }
+    }
+    let suffix: u64 = 1
+    while taken.contains(name) {
+        name = "$prefix$id.$suffix"
+        suffix += 1
+    }
+    move name
+}
+
+// Reuse a name only when all calls in this owner agree and no child inherits its resources.
+priv fn bind_children(
+    mut g: Graph, parent: Frame, frames: [Frame], mut revision: Revision,
+) fails { Error } {
+    if revision.children.len() == 0 { return }
+    let objects = edit_resources(mut g, parent, mut revision, "XObject")?
+    let counts: std.BTreeMap<(str, u64), u64> = std.BTreeMap.new()
+    for (index, id) in revision.children {
+        let key = (frames[index].name.clone(), id)
+        let n = counts.get_cloned(key) ?? 0
+        counts.insert(move key, n + 1)
+    }
+    let assigned: std.BTreeMap<(str, u64), str> = std.BTreeMap.new()
+    for (index, id) in revision.children {
+        let child = frames[index]
+        let key = (child.name.clone(), id)
+        let name = if assigned.get_cloned(key) is .Some(existing) { move existing } else {
+            let all = counts.get_cloned(key) == parent.counts.get_cloned(child.name)
+            let value = if !parent.lends_resources && all { child.name.clone() } else { unused_name(g, objects, "X", id) }
+            put(mut g, objects, value, id)?
+            assigned.insert(move key, value.clone())
+            move value
+        }
+        if name != child.name { revision.patches.push(Patch { span: child.call, text: "/$name" }) }
+    }
+}
+
+// Only compare edits of the same stream with the same resources. Byte offsets are local to that stream.
+priv fn revision_key(trace: Trace, revision: Revision, changes: [Paint]) -> str {
+    let key = std.text.Builder.new()
+    for patch in revision.patches {
+        key.push_str("P${patch.span.start}:${patch.span.end}:${patch.text.len()}:")
+        key.push_str(patch.text)
+    }
+    for index in revision.styles {
+        let change = changes[index]
+        if change.property is .Style(edit) {
+            let start = trace.targets[change.ordinal].start
+            key.push_str("S$start:${change.command}:${edit.stroke}:${edit.fill}:${edit.op}")
+        }
+    }
+    for (index, id) in revision.children { key.push_str("C${trace.frames[index].call.start}:$id") }
+    key.finish()
+}
+
+priv fn apply_changes(mut g: Graph, slot: Slot, trace: Trace, changes: [Paint]) -> u64 fails { Error } {
+    let revisions: Vec<Revision> = []
+    for _ in 0..trace.frames.len() { revisions.push(Revision { patches: [], resources: 0 }) }
+    let seen: Set<u64> = Set.new()
+    let wrapped: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    for index in 0..changes.len() {
+        let change = changes[index]
+        if change.page != slot.occurrence || change.revision != slot.revision || change.ordinal >= trace.targets.len() {
+            fail request("foreign or stale paint target")
+        }
+        let target = trace.targets[change.ordinal]
+        let (key, location) = match change.property {
+            .Stroke => (0u64, target.stroke),
+            .Fill => (1u64, target.fill),
+            .Width => (2u64, target.width),
+            .Style(_) => {
+                for n in 0..3 {
+                    if !seen.insert(change.ordinal * 3 + n) { fail request("duplicate paint operation") }
+                }
+                revisions[target.frame].styles.push(index)
+                continue
+            },
+        }
+        if !seen.insert(change.ordinal * 3 + key) { fail request("duplicate paint operation") }
+        let frame = target.frame
+        if has_span(location) {
+            revisions[frame].patches.push(Patch { span: location, text: change.command.clone() })
+        } else {
+            if target.clipped { fail unsupported("path modifies the clipping region") }
+            let next = match wrapped.get_cloned(change.ordinal) {
+                .Some(existing) => "$existing ${change.command}",
+                .None => change.command.clone(),
+            }
+            wrapped.insert(change.ordinal, move next)
+        }
+    }
+    wrapped.for_each { ordinal, cmds =>
+        let target = trace.targets[ordinal]
+        let frame = target.frame
+        let start = Span { start: target.start, end: target.start }
+        let end = Span { start: target.end, end: target.end }
+        revisions[frame].patches.push(Patch { span: start, text: "q $cmds " })
+        revisions[frame].patches.push(Patch { span: end, text: " Q" })
+    }
+    let old = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
+    let page = detached(mut g, old)?
+    let comp_scratch = std.compress.deflate.CompressScratch.new()
+    let shared: std.BTreeMap<(u64, u64, str), u64> = std.BTreeMap.new()
+    for k in 0..trace.frames.len() {
+        let i = trace.frames.len() - k - 1
+        let frame = trace.frames[i]
+        if revisions[i].children.len() == 0 && revisions[i].styles.len() == 0 && revisions[i].patches.len() == 0 { continue }
+        let id = frame.stream
+        let reuse = frame.parent != std.u64.MAX && lookup(g, id, "StructParent") == 0 && lookup(g, id, "StructParents") == 0
+        let key = (id, frame.resources, if reuse { revision_key(trace, revisions[i], changes) } else { "" })
+        if reuse && shared.get_cloned(key) is .Some(existing) {
+            revisions[frame.parent].children.push((i, existing))
+            continue
+        }
+        bind_children(mut g, frame, trace.frames, mut revisions[i])?
+        apply_styles(mut g, frame, trace.targets, changes, mut revisions[i])?
+        let resources = revisions[i].resources
+        if frame.parent == std.u64.MAX {
+            if resources != 0 { put(mut g, page, "Resources", resources)? }
+            if revisions[i].patches.len() != 0 {
+                let content = splice(frame.bytes, mut revisions[i].patches)?
+                let dict = if id == 0 { add(mut g, .Dict([])) } else { copy_dict(mut g, id)? }
+                let replacement = stream_with(mut g, dict, move content, mut comp_scratch)?
+                put(mut g, page, "Contents", replacement)?
+            }
+        } else {
+            let dict = copy_dict(mut g, id)?
+            if resources != 0 { put(mut g, dict, "Resources", resources)? }
+            let replacement = if revisions[i].patches.len() == 0 {
+                let next_data = match g.nodes[id] {
+                    .Stream { data, .. } => match data {
+                        .Owned(bytes) => StreamData.Owned(bytes.clone()),
+                        .Source { start, len } => StreamData.Source { start, len },
+                    },
+                    _ => fail invalid("missing stream"),
+                }
+                indirect(mut g, .Stream { dict, data: move next_data })
+            } else {
+                let content = splice(frame.bytes, mut revisions[i].patches)?
+                stream_with(mut g, dict, move content, mut comp_scratch)?
+            }
+            if reuse { shared.insert(move key, replacement) }
+            revisions[frame.parent].children.push((i, replacement))
+        }
+    }
+    page
+}
+
+pub fn EditPage.apply(mut page: EditPage, changes: [Paint]) fails { Error } {
+    if changes.len() == 0 { return }
+    if changes.len() > 500_000 { fail limit("paint operations") }
+    let pos = page.offset.to_i64()
+    let slot = page.work[0].order[page.offset]
+    let cached = std.mem.replace(mut page.trace, .None)
+    let trace = match move cached {
+        .Some(t) => move t,
+        .None => trace_page(page.work[0].graph, slot) catch { e => fail at_page(e, pos) },
+    }
+    let id = apply_changes(mut page.work[0].graph, slot, trace, changes) catch { e => fail at_page(e, pos) }
+    page.work[0].order[page.offset].page = id
+    page.work[0].order[page.offset].revision = std.sync.next_unique_id()
+    page.work[0].keep_original = false
+}
+
+/// Exact PDF spellings for a complete style replacement.
+pub struct PaintOperands {
+    pub width: str,
+    pub stroke: Vec<str>,
+    pub fill: Vec<str>,
+    pub stroke_alpha: str,
+    pub fill_alpha: str,
+}
+
+priv struct StyleEdit {
+    priv name: str,
+    priv span: Span,
+    priv stroke: str,
+    priv fill: str,
+    priv op: str,
+}
+
+priv fn checked_operand(text: str, component: bool) fails { Error } {
+    let lex = new_lexer(0, text.len())
+    let token = read_token(text, mut lex)?
+    if token.start != 0 || token.end != text.len() || (!(token.kind is .Int(_)) && !(token.kind is .Real)) {
+        fail request("expected a single numeric operand")
+    }
+    let value = numeric_value(text)?
+    if value < 0.0 || (component && value > 1.0) { fail request("operand out of range") }
+}
+
+priv fn color_command(parts: [str], stroke: bool) -> str fails { Error } {
+    if parts.len() != 1 && parts.len() != 3 { fail request("expected gray or RGB") }
+    for text in parts { checked_operand(text, true)? }
+    if parts.len() == 1 {
+        let op = if stroke { "G" } else { "g" }
+        return "${parts[0]} $op"
+    }
+    let op = if stroke { "RG" } else { "rg" }
+    "${parts[0]} ${parts[1]} ${parts[2]} $op"
+}
+
+pub fn IsolatedPath.paint(path: IsolatedPath, values: PaintOperands, operator: str) -> Paint fails { Error } {
+    match operator {
+        "s" | "S" | "f" | "f*" | "B" | "B*" | "b" | "b*" => {},
+        _ => fail request("invalid paint operator"),
+    }
+    checked_operand(values.width, false)?
+    checked_operand(values.stroke_alpha, true)?
+    checked_operand(values.fill_alpha, true)?
+    let stroke = color_command(values.stroke, true)?
+    let fill = color_command(values.fill, false)?
+    let edit = StyleEdit {
+        name: path.state_name.clone(), span: path.state_span,
+        stroke: values.stroke_alpha.clone(), fill: values.fill_alpha.clone(), op: operator.clone(),
+    }
+    Paint {
+        page: path.page, revision: path.revision, ordinal: path.ordinal,
+        property: .Style(move edit), command: "${values.width} w $stroke $fill",
+    }
+}
+
+priv fn apply_styles(
+    mut g: Graph, frame: Frame, targets: [Target], changes: [Paint], mut revision: Revision,
+) fails { Error } {
+    if revision.styles.len() == 0 { return }
+    let states = edit_resources(mut g, frame, mut revision, "ExtGState")?
+    let counts: std.BTreeMap<(u64, str, str), u64> = std.BTreeMap.new()
+    for index in revision.styles {
+        let change = changes[index]
+        let .Style(edit) = change.property else { fail request("missing style") }
+        let key = (targets[change.ordinal].state, edit.stroke.clone(), edit.fill.clone())
+        let n = counts.get_cloned(key) ?? 0
+        counts.insert(move key, n + 1)
+    }
+    let assigned: std.BTreeMap<(u64, str, str), str> = std.BTreeMap.new()
+    for index in revision.styles {
+        let change = changes[index]
+        let target = targets[change.ordinal]
+        let .Style(edit) = change.property else { fail request("missing style") }
+        if !has_span(target.width) || !has_span(target.fill) || target.state == 0 {
+            fail request("missing isolated path")
+        }
+        let key = (target.state, edit.stroke.clone(), edit.fill.clone())
+        let name = if assigned.get_cloned(key) is .Some(existing) { move existing } else {
+            let state = copy_dict(mut g, target.state)?
+            let stroke = add(mut g, .Scalar(edit.stroke.clone()))
+            let fill = add(mut g, .Scalar(edit.fill.clone()))
+            put(mut g, state, "CA", stroke)?
+            put(mut g, state, "ca", fill)?
+            let all = counts.get_cloned(key) == frame.states.get_cloned(target.state)
+            let value = if !frame.lends_resources && all { edit.name.clone() } else { unused_name(g, states, "GS", state) }
+            put(mut g, states, value, state)?
+            assigned.insert(move key, value.clone())
+            move value
+        }
+        if name != edit.name { revision.patches.push(Patch { span: edit.span, text: "/$name" }) }
+        let colors = Span { start: target.width.start, end: target.fill.end }
+        revision.patches.push(Patch { span: colors, text: change.command.clone() })
+        let op = Span { start: target.operator_start, end: target.end }
+        revision.patches.push(Patch { span: op, text: edit.op.clone() })
+    }
+}

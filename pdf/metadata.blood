@@ -1,0 +1,171 @@
+namespace x.pdf
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+}
+
+priv fn effective_version(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId) -> Version fails { Error } {
+    let header = Version { major: doc.version.major, minor: doc.version.minor }
+    let .Some(id) = strict_doc_entry(data, mut doc, root, "Version")? else { return header }
+    let .Name(span) = pdf.arena_get(doc.arena, id) else { fail invalid("catalog version") }
+    let name = span_bytes(data, doc, span)
+    if name.len() != 3 || name[1] != '.' || name[0] < '0' || name[0] > '9' || name[2] < '0' || name[2] > '9' {
+        fail invalid("catalog version")
+    }
+    let major = name[0] - '0'
+    let minor = name[2] - '0'
+    if major > header.major || (major == header.major && minor > header.minor) {
+        Version { major, minor }
+    } else { header }
+}
+
+pub fn Document.version(doc: Document) -> Version { doc.version }
+
+pub fn Draft.require_version(mut draft: Draft, version: Version) fails { Error } {
+    if !(version.major == 1 && version.minor <= 7 || version.major == 2 && version.minor == 0) {
+        fail request("unsupported PDF version")
+    }
+    let major = draft.work[0].graph.major
+    let minor = draft.work[0].graph.minor
+    if version.major > major || (version.major == major && version.minor > minor) {
+        draft.work[0].graph.major = version.major
+        draft.work[0].graph.minor = version.minor
+        draft.work[0].dirty = true
+    }
+}
+
+// PDFDocEncoding differs from Latin-1 at the diacritics and punctuation in ISO 32000-1, Annex D.
+priv fn pdf_text(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() > 1_048_576 { fail limit("text string") }
+    if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 {
+        if bytes.len() % 2 != 0 { fail invalid("odd UTF-16 text length") }
+        let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2 - 1)
+        for i in 1..bytes.len() / 2 { units.push(std.bytes.load_u16_be(bytes, 2 * i)) }
+        return std.sys.utf16_slice_to_utf8(units.view_of()) catch { _ => fail invalid("invalid UTF-16 text") }
+    }
+    if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        return std.bytes.to_str(bytes[3..bytes.len()]) catch { _ => fail invalid("invalid UTF-8 text") }
+    }
+    let marks: [u16; 8] = [728, 711, 710, 729, 733, 731, 730, 732]
+    let special: [u16; 31] = [
+        8226, 8224, 8225, 8230, 8212, 8211, 402, 8260, 8249, 8250, 8722, 8240, 8222, 8220, 8221, 8216,
+        8217, 8218, 8482, 64257, 64258, 321, 338, 352, 376, 381, 305, 322, 339, 353, 382,
+    ]
+    let out = ""
+    for byte in bytes {
+        let n = byte.to_u64()
+        if n == 127 || n == 159 || n == 173 { fail invalid("undefined PDFDocEncoding byte") }
+        let cp = if n >= 24 && n < 32 { marks[n - 24] } else if n >= 128 && n < 159 {
+            special[n - 128]
+        } else if n == 160 { 8364u16 } else { byte.to_u16() }
+        std.text.push_char(mut out, std.text.Char(cp.to_u32()))
+    }
+    out
+}
+
+priv fn encode_text(text: str) -> Vec<u8> fails { Error } {
+    if text.len() > 524_287 { fail limit("text string") }
+    let units = std.sys.utf8_to_utf16_nul(text)
+    let bytes = std.bytes.Bytes.with_capacity(units.len() * 2)
+    bytes.push_u16_be(0xfeff)
+    for i in 0..units.len() - 1 { bytes.push_u16_be(units[i]) }
+    bytes.into_vec()
+}
+
+priv fn read_title(bytes: [u8], mut doc: pdf.Doc) -> Option<str> fails { Error } {
+    let .Some((num, _)) = doc.info_ref else { return .None }
+    let id = pdf.get_obj(bytes, mut doc, num) catch { e => fail failure(e, .None) }
+    if !(pdf.arena_get(doc.arena, id) is .Dict { .. }) { fail invalid("document information dictionary") }
+    let info = info_object(bytes, mut doc) catch { e => fail failure(e, .None) }
+    let .Some(dict) = info else { fail invalid("document information reference") }
+    let .Some(title) = strict_doc_entry(bytes, mut doc, dict, "Title")? else { return .None }
+    let .Str(span) = pdf.arena_get(doc.arena, title) else { fail invalid("document title") }
+    .Some(pdf_text(span_bytes(bytes, doc, span))?)
+}
+
+pub fn Document.title(doc: Document) -> Option<str> fails { Error } {
+    let data = doc.bytes()
+    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Option<str>, Error> {
+        try read_title(data, mut reader)
+    })
+    match move result {
+        .Ok(title) => move title,
+        .Err(e) => fail move e,
+    }
+}
+
+pub fn Draft.set_title(mut draft: Draft, title: str) fails { Error } {
+    let root = draft.work[0].graph.root
+    if lookup(draft.work[0].graph, root, "Metadata") != 0 { fail unsupported("updating an XMP title") }
+    let encoded = encode_text(title)?
+    let info = draft.work[0].graph.info
+    if info == 0 {
+        info = indirect(mut draft.work[0].graph, .Dict([]))
+        draft.work[0].graph.info = info
+    }
+    let current = lookup(draft.work[0].graph, info, "Title")
+    if current != 0 {
+        let .Text(bytes) = draft.work[0].graph.nodes[current] else { fail invalid("document title") }
+        if pdf_text(bytes)? == title { return }
+    }
+    let text = add(mut draft.work[0].graph, .Text(move encoded))
+    put(mut draft.work[0].graph, info, "Title", text)?
+    draft.require_version(Version { major: 1, minor: 2 })?
+    draft.work[0].dirty = true
+}
+
+priv fn label_number(style: str, number: u64, budget: u64) -> str fails { Error } {
+    if number == 0 || number > 1_000_000 { fail limit("page label number") }
+    if style == "D" { return "$number" }
+    let text = ""
+    if style == "A" || style == "a" {
+        let count = (number - 1) / 26 + 1
+        if count > budget { fail limit("page label length") }
+        let base = if style == "a" { 97u32 } else { 65u32 }
+        let letter = std.text.Char(base + ((number - 1) % 26).to_u32())
+        for _ in 0..count { std.text.push_char(mut text, letter) }
+    } else if style == "R" || style == "r" {
+        let n = number
+        for (value, digits) in [
+            (1000u64, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+            (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+        ] {
+            while n >= value { text.push(digits); n -= value }
+        }
+        if style == "r" { return std.text.ascii_lower_str(text) }
+    } else { fail invalid("unknown page label style") }
+    move text
+}
+
+/// Return printed labels in draft order. An absent rule leaves the label unset.
+pub fn Draft.labels(draft: Draft, max_bytes: u64, max_label: u64) -> Vec<Option<str>> fails { Error } {
+    let g = draft.work[0].graph
+    let tree = lookup(g, g.root, "PageLabels")
+    if tree == 0 { return Vec.filled(draft.work[0].order.len(), .None) }
+    let (base, rules) = label_ranges(g, tree)?
+    let result: Vec<Option<str>> = []
+    let remaining = max_bytes
+    for slot in draft.work[0].order {
+        let source = slot.source
+        let rule = rules[source]
+        if rule == 0 { result.push(.None); continue }
+        expect_dict(g, rule, "page label")?
+        let prefix = lookup(g, rule, "P")
+        let label = if g.nodes[prefix] is .Text(bytes) { pdf_text(bytes)? } else { "" }
+        let bound = std.num.min<u64>(remaining, max_label)
+        if label.len() > bound { fail limit("page label length") }
+        if g.nodes[lookup(g, rule, "S")] is .Name(style) {
+            let start = lookup(g, rule, "St")
+            let first = if start == 0 { 1u64 } else { unsigned(g, start)? }
+            if first == 0 || first > 1_000_000 { fail limit("page label start") }
+            let suffix = label_number(style, first + source - base[source], bound - label.len())?
+            label.push(suffix)
+        }
+        if label.len() > bound { fail limit("page label length") }
+        remaining -= label.len()
+        result.push(.Some(move label))
+    }
+    move result
+}

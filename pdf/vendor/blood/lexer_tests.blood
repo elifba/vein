@@ -1,0 +1,114 @@
+namespace x.pdf
+
+priv const PDF_WHITESPACE: [u8; 6] = [0, 9, 10, 12, 13, 32]
+priv const PDF_DELIMITERS: [u8; 10] = ['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']
+priv fn assert_error(got: Option<pdf.Error>, want: pdf.Error, label: str) needs { std.test.Asserts } {
+    match got {
+        .Some(err) => std.test.assert_msg(
+            err == want,
+            "$label: got ${pdf.format_pdf_error(err)}, want ${pdf.format_pdf_error(want)}",
+        ),
+        .None => std.test.fail_msg("$label: expected ${pdf.format_pdf_error(want)}, got ok"),
+    }
+}
+
+priv fn assert_bytes_eq(got: [u8], want: [u8], label: str) needs { std.test.Asserts } {
+    std.test.assert_msg(
+        std.bytes.eq(got, want),
+        "$label: bytes differ (got len ${got.len()}, want len ${want.len()})",
+    )
+}
+priv fn ref_is_pdf_whitespace(b: u8) -> bool {
+    for ws in PDF_WHITESPACE {
+        if b == ws {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ref_is_pdf_delimiter(b: u8) -> bool {
+    for delim in PDF_DELIMITERS {
+        if b == delim {
+            return true
+        }
+    }
+    false
+}
+test "lexer character classification matches ISO 32000-1 whitespace and delimiters" {
+    for code in 0..256 {
+        let b = code.to_u8()
+        let want_ws = ref_is_pdf_whitespace(b)
+        let want_delim = ref_is_pdf_delimiter(b)
+        assert is_pdf_ws(b) == want_ws
+        let want_regular = !want_ws && !want_delim
+        assert is_pdf_regular(b) == want_regular
+    }
+}
+
+test "lexer tokenizes numbers, strings, names, comments, braces, and delimiters" {
+    let src = "% comment\n<< /Type /Page#20Name /N -42 /R 3.25 /S (hi (a\\)b) \\101) /H <4869 2> /A [1 0 R] >> {}"
+    let lex = new_lexer(0, src.len())
+    let t0 = next_token(src, mut lex)?
+    assert t0.kind is .LDict
+    let t1 = next_token(src, mut lex)?
+    assert t1.kind is .Name(false)
+    assert tok_eq(src, t1, "Type")
+    let t2 = next_token(src, mut lex)?
+    assert t2.kind is .Name(true)
+    let dec_name = std.bytes.Bytes.new()
+    decode_name_into(src, t2.start, t2.end, mut dec_name)?
+    assert_bytes_eq(dec_name.view_of(), "Page Name", "decoded name")
+    let _ = next_token(src, mut lex)?
+    assert next_token(src, mut lex)?.kind == .Int(-42)
+    let _ = next_token(src, mut lex)?
+    let t6 = next_token(src, mut lex)?
+    assert t6.kind is .Real
+    let _ = next_token(src, mut lex)?
+    let t8 = next_token(src, mut lex)?
+    assert t8.kind is .LitStr(true)
+    let _ = next_token(src, mut lex)?
+    let t10 = next_token(src, mut lex)?
+    assert t10.kind is .HexStr
+    let _ = next_token(src, mut lex)?
+    assert next_token(src, mut lex)?.kind is .LBracket
+    assert next_token(src, mut lex)?.kind == .Int(1)
+    assert next_token(src, mut lex)?.kind == .Int(0)
+    let r_tok = next_token(src, mut lex)?
+    assert r_tok.kind is .Kw
+    assert tok_eq(src, r_tok, "R")
+    assert next_token(src, mut lex)?.kind is .RBracket
+    assert next_token(src, mut lex)?.kind is .RDict
+    let lb = next_token(src, mut lex)?
+    assert lb.kind is .Kw
+    assert tok_eq(src, lb, "{")
+    let rb = next_token(src, mut lex)?
+    assert rb.kind is .Kw
+    assert tok_eq(src, rb, "}")
+    assert next_token(src, mut lex)?.kind is .Eof
+}
+
+test "lexer handles integer overflow boundaries, escapes, and decode errors" {
+    let nums = "+7 .5 5. -.5 9223372036854775807 -9223372036854775808 9223372036854775808 -9223372036854775809"
+    let lex = new_lexer(0, nums.len())
+    assert next_token(nums, mut lex)?.kind == .Int(7)
+    assert next_token(nums, mut lex)?.kind is .Real
+    assert next_token(nums, mut lex)?.kind is .Real
+    assert next_token(nums, mut lex)?.kind is .Real
+    assert next_token(nums, mut lex)?.kind == .Int(9_223_372_036_854_775_807)
+    assert next_token(nums, mut lex)?.kind == .Int(-9_223_372_036_854_775_807 - 1)
+    assert next_token(nums, mut lex)?.kind is .Real
+    assert next_token(nums, mut lex)?.kind is .Real
+
+    let out = std.bytes.Bytes.new()
+    assert_error((try decode_name_into("a#2", 0, 3, mut out)).err(), .Syntax { at: 1, msg: "incomplete hex escape in name" }, "short name escape")
+    assert_error((try decode_name_into("a#ZZ", 0, 4, mut out)).err(), .Syntax { at: 1, msg: "invalid hex escape in name" }, "bad name escape")
+    assert_error((try decode_name_into("a#00", 0, 4, mut out)).err(), .Syntax { at: 1, msg: "NUL escape forbidden in PDF name" }, "nul name escape")
+    assert_error((try decode_name_into("ab", 2, 1, mut out)).err(), .UnexpectedEof(1), "inverted name span")
+
+    let parens = "${std.text.repeat("(", pdf.MAX_PAREN_DEPTH + 1)}${std.text.repeat(")", pdf.MAX_PAREN_DEPTH + 1)}"
+    let plex = new_lexer(0, parens.len())
+    assert_error((try next_token(parens, mut plex)).err(), .DepthLimitExceeded, "paren depth limit")
+    assert plex.pos == 0
+}
+

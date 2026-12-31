@@ -1,0 +1,109 @@
+namespace x.pdf
+
+/// Normalized corners in default user space, before rotation.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+/// Display dimensions in points.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(Eq, Show)
+pub struct Page {
+    priv position: i64,
+    priv media: Rect,
+    priv crop: Rect,
+    priv degrees: i64,
+    priv unit: f64,
+    priv size: Size,
+}
+
+pub fn Page.index(page: Page) -> i64 { page.position }
+pub fn Page.media_box(page: Page) -> Rect { page.media }
+pub fn Page.crop_box(page: Page) -> Rect { page.crop }
+pub fn Page.rotation(page: Page) -> i64 { page.degrees }
+pub fn Page.user_unit(page: Page) -> f64 { page.unit }
+pub fn Page.visible_size(page: Page) -> Size { page.size }
+
+priv fn display_size(media: Rect, crop: Rect, degrees: i64, unit: f64) -> Size fails { pdf.Error } {
+    let width = media.x1.min(crop.x1) - media.x0.max(crop.x0)
+    let height = media.y1.min(crop.y1) - media.y0.max(crop.y0)
+    if width <= 0.0 || height <= 0.0 {
+        width = media.x1 - media.x0
+        height = media.y1 - media.y0
+    }
+    width *= unit
+    height *= unit
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        fail .InvalidPageTree { msg: "invalid display dimensions" }
+    }
+    if degrees == 90 || degrees == 270 {
+        Size { width: height, height: width }
+    } else {
+        Size { width, height }
+    }
+}
+
+priv fn number(data: [u8], doc: pdf.Doc, value: pdf.Obj) -> f64 fails { pdf.Error } {
+    match value {
+        .Int(v) => v.to_f64(),
+        .Real(span) => {
+            let v = std.num.parse_f64_bytes(span_bytes(data, doc, span)) catch {
+                _ => fail .InvalidPageTree { msg: "invalid numeric operand" }
+            }
+            if !v.is_finite() { fail .InvalidPageTree { msg: "nonfinite geometry" } }
+            v
+        },
+        _ => fail .InvalidPageTree { msg: "expected a numeric operand" },
+    }
+}
+
+priv fn rectangle(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Rect fails { pdf.Error } {
+    let resolved = pdf.resolve_obj(data, mut doc, id)?
+    let .Array { start, len } = pdf.arena_get(doc.arena, resolved) else {
+        fail .InvalidPageTree { msg: "expected a page box array" }
+    }
+    if len != 4 { fail .InvalidPageTree { msg: "expected four page box coordinates" } }
+    let coords: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let item = doc.arena.items()[start.to_u64() + i]
+        let coordinate = pdf.resolve_obj(data, mut doc, item)?
+        coords[i] = number(data, doc, pdf.arena_get(doc.arena, coordinate))?
+    }
+    Rect {
+        x0: coords[0].min(coords[2]), y0: coords[1].min(coords[3]),
+        x1: coords[0].max(coords[2]), y1: coords[1].max(coords[3]),
+    }
+}
+
+priv fn read_page(data: [u8], mut doc: pdf.Doc, info: pdf.PageInfo, index: i64) -> Page fails { pdf.Error } {
+    let .Some(box_id) = info.inh_mediabox else {
+        fail .InvalidPageTree { msg: "missing /MediaBox" }
+    }
+    let media = rectangle(data, mut doc, box_id)?
+    let crop = match info.inh_cropbox {
+        .Some(id) => rectangle(data, mut doc, id)?,
+        .None => media,
+    }
+    let rotate = info.inh_rotate ?? 0
+    if rotate % 90 != 0 { fail .InvalidPageTree { msg: "/Rotate must be a multiple of 90" } }
+    let degrees = (rotate % 360 + 360) % 360
+
+    // UserUnit belongs to the leaf page. Only the boxes and rotation inherit.
+    let page = pdf.get_obj(data, mut doc, info.obj_num)?
+    let unit = match entry(data, mut doc, page, "UserUnit")? {
+        .Some(id) => number(data, doc, pdf.arena_get(doc.arena, id))?,
+        .None => 1.0,
+    }
+    if unit <= 0.0 { fail .InvalidPageTree { msg: "/UserUnit must be positive" } }
+    let size = display_size(media, crop, degrees, unit)?
+    Page { position: index, media, crop, degrees, unit, size }
+}

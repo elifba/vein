@@ -1,0 +1,60 @@
+namespace x.pdf
+
+priv fn dimension(token: Token) -> u64 fails { Error } {
+    let .Int(n) = token.kind else { fail invalid("expected inline image dimension") }
+    if n <= 0 || n > 2_147_483_647 { fail invalid("invalid inline image dimension") }
+    n.to_u64()
+}
+
+// An EI byte sequence in the samples is not a delimiter.
+priv fn skip_image(bytes: [u8], mut lex: Lexer) fails { Error } {
+    let width = 0u64
+    let height = 0u64
+    let components = 0u64
+    let bits = 0u64
+    let mask = false
+    loop {
+        let t = read_token(bytes, mut lex)?
+        if t.kind is .Kw && tok_eq(bytes, t, "ID") { break }
+        let key = token_name(bytes, t)?
+        let arg = read_token(bytes, mut lex)?
+        match key {
+            "Width" | "W" => { width = dimension(arg)? },
+            "Height" | "H" => { height = dimension(arg)? },
+            "BitsPerComponent" | "BPC" => { bits = dimension(arg)? },
+            "ImageMask" | "IM" => { mask = arg.kind is .Kw && tok_eq(bytes, arg, "true") },
+            "ColorSpace" | "CS" => {
+                components = match token_name(bytes, arg)? {
+                    "G" | "DeviceGray" => 1,
+                    "RGB" | "DeviceRGB" => 3,
+                    "CMYK" | "DeviceCMYK" => 4,
+                    _ => fail unsupported("inline image color space"),
+                }
+            },
+            "F" | "Filter" => fail unsupported("filtered inline image"),
+            "I" | "Interpolate" | "Intent" => {},
+            "D" | "Decode" => {
+                if !(arg.kind is .LBracket) { fail invalid("expected image decode array") }
+                loop {
+                    let part = read_token(bytes, mut lex)?
+                    if part.kind is .RBracket { break }
+                    if !(part.kind is .Int(_)) && !(part.kind is .Real) { fail invalid("invalid image decode array") }
+                }
+            },
+            _ => fail unsupported("inline image dictionary entry"),
+        }
+    }
+    if mask { components = 1; bits = 1 }
+    if width == 0 || height == 0 || components == 0 ||
+        (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) {
+        fail invalid("invalid inline image")
+    }
+    if lex.pos >= bytes.len() || !is_pdf_ws(bytes[lex.pos]) { fail invalid("expected image separator") }
+    lex.pos += 1
+    if bytes[lex.pos - 1] == '\r' && lex.pos < bytes.len() && bytes[lex.pos] == '\n' { lex.pos += 1 }
+    let stride = (width * components * bits + 7) / 8
+    if height > (bytes.len() - lex.pos) / stride { fail invalid("truncated inline image") }
+    lex.pos += stride * height
+    if lex.pos >= bytes.len() || !is_pdf_ws(bytes[lex.pos]) { fail invalid("missing image boundary") }
+    expect_operator(bytes, mut lex, "EI")?
+}

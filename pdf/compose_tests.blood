@@ -1,0 +1,163 @@
+namespace x.pdf
+
+test "extend keeps links in their own instance after interleaving" {
+    let source = open(linked())?
+    defer source.close()
+    let draft = new()
+    let pages = draft.pages()
+    assert (try pages.extend(source, [0, 9])) is .Err(.BadIndex { .. })
+    assert pages.len() == 0
+    let a = pages.extend(source, [-1, 0, -1])?
+    let b = pages.extend(source, [0, 1])?
+    assert a != b
+    pages.reorder([0, 3, 1, 4, 2])?
+    let saved = draft.placements()
+    assert saved[0].instance == .Some(a) && saved[1].instance == .Some(b)
+    assert saved[0].original == .Some(1) && saved[1].original == .Some(0)
+    assert saved[0].occurrence != saved[4].occurrence
+    let output = draft.finish()?
+    defer output.close()
+    let graph = editable(output)?
+    let targets: [u64; 5] = [2, 3, 0, 1, 2]
+    for i in 0..targets.len() {
+        let page = graph.leaves[i]
+        let link = items(graph, lookup(graph, page, "Annots"))?[0]
+        assert lookup(graph, link, "P") == page
+        assert items(graph, lookup(graph, link, "Dest"))?[0] == graph.leaves[targets[i]]
+    }
+}
+
+test "append and insert keep each source alive after close" {
+    let draft = new()
+    {
+        let tiny = open(one_page("/Rotate 90"))?
+        defer tiny.close()
+        let tall = open(one_page("/UserUnit 2"))?
+        defer tall.close()
+        let pages = draft.pages()
+        let _ = pages.append(tiny, -1)?
+        let _ = pages.insert(-1, tall, 0)?
+    }
+    let out = draft.finish()?
+    defer out.close()
+    assert out.pages().first()?.visible_size() == Size { width: 600.0, height: 1000.0 }
+    assert out.pages().last()?.visible_size() == Size { width: 500.0, height: 300.0 }
+}
+
+test "place a shared vector Form on blank pages with independent transforms" {
+    let draft = new()
+    let bounds = Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 50.0 }
+    for bad in ["0 0 m", "/Missing Do", "1 0 0 rg Q", "q 0 0 m 2 l S Q"] {
+        assert (try draft.add_form(Drawing { bounds, commands: str_bytes(bad) })) is .Err(_)
+    }
+    let raw = "q 0 G 1 w 0 0 m 20.1234567890123456789 12 l S Q"
+    let form = draft.add_form(Drawing { bounds, commands: str_bytes(raw) })?
+    let size = Size { width: 200.0, height: 100.0 }
+    let other = new()
+    let wrong = other.pages()
+    let foreign = wrong.add_blank(size)?
+    assert (try foreign.place(form, Matrix {})) is .Err(.Invalid { .. })
+    let pages = draft.pages()
+    let first = pages.add_blank(size)?
+    first.place(form, Matrix {})?
+    let last = pages.add_blank(size)?
+    last.place(form, Matrix { e: 10.0, f: 20.0 })?
+    last.place(form, Matrix { e: 50.0, f: 40.0 })?
+    assert last.paths()?.len() == 2
+    assert draft.placements()[0].original is .None
+    let doc = draft.finish()?
+    defer doc.close()
+    assert doc.pages().len() == 2
+    assert doc.pages().first()?.visible_size() == size
+    let again = doc.draft()?
+    let after = again.pages()
+    let p = after.last()?
+    let target = p.paths()?.last()?
+    p.apply([Paint.line_width(target, 3.0)?])?
+    let result = again.finish()?
+    defer result.close()
+    let g = editable(result)?
+    let objects = inherited(g, g.leaves[0], "Resources")?
+    let .Dict(entries) = g.nodes[lookup(g, objects, "XObject")] else { fail invalid("missing Form") }
+    assert std.bytes.eq(decoded(g, entries[0].value, 512)?, raw)
+}
+
+test "title, PDFDocEncoding and version round trip through the public reader" {
+    let source = open(fixture([CATALOG, EMPTY_TREE, "<< /Title <41809aa0> >>"], "/Info 3 0 R"))?
+    defer source.close()
+    assert source.title()? == .Some("A•ı€")
+    assert (try pdf_text([254, 255, 216, 0])) is .Err(.Malformed { .. })
+    let draft = new()
+    let pages = draft.pages()
+    let _ = pages.add_blank(Size { width: 120.0, height: 150.0 })?
+    draft.set_title("Alıştırma 🖋")?
+    draft.require_version(Version { major: 2, minor: 0 })?
+    draft.require_version(Version { major: 1, minor: 6 })?
+    let doc = draft.finish()?
+    defer doc.close()
+    assert doc.title()? == .Some("Alıştırma 🖋")
+    assert doc.version() == Version { major: 2, minor: 0 }
+    let same = doc.draft()?
+    same.set_title("Alıştırma 🖋")?
+    let exact = same.finish()?
+    defer exact.close()
+    assert std.bytes.eq(doc.bytes(), exact.bytes())
+}
+
+test "outline destinations follow the chosen occurrence and survive extraction" {
+    let source = open(linked())?
+    defer source.close()
+    let draft = source.select([1, 0, 1])?
+    let roots: Vec<Heading> = [
+        Heading { title: "Ünite", page: .None },
+        Heading { title: "Kopya", page: .Some(-1), depth: 1 },
+        Heading { title: "Kısım", page: .Some(0), depth: 2 },
+        Heading { title: "Ek", page: .Some(1) },
+    ]
+    draft.set_outline(roots)?
+    let pages = draft.pages()
+    pages.reorder([1, 2, 0])?
+    let output = draft.finish()?
+    defer output.close()
+    let list = output.outline()?
+    assert list.len() == 4 && list[0].title == "Ünite"
+    assert list[1].page == .Some(1) && list[2].page == .Some(2)
+    assert list[2].depth == 2 && list[3].depth == 0
+    let selected = output.select([2, 0])?
+    let two = selected.finish()?
+    defer two.close()
+    let after = two.outline()?
+    assert after[1].page is .None && after[2].page == .Some(0) && after[3].page == .Some(1)
+}
+
+test "outline reads only navigation data and detects cycles" {
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>"
+    let outline = "<< /Type /Outlines /First 4 0 R /Last 4 0 R >>"
+    let source = open(fixture([
+        catalog.clone(), EMPTY_TREE, outline.clone(), "<< /Title (Index) /Parent 3 0 R >>", "<< /Type /Sig >>",
+    ]))?
+    defer source.close()
+    assert source.outline()?[0].title == "Index"
+    assert (try source.draft()) is .Err(.Unsupported { .. })
+    let cyclic = open(fixture([
+        catalog, EMPTY_TREE, outline, "<< /Title (Index) /Parent 3 0 R /Next 4 0 R >>",
+    ]))?
+    defer cyclic.close()
+    assert (try cyclic.outline()) is .Err(.Malformed { .. })
+}
+
+test "a catalog can raise the output version of an imported page" {
+    let source = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Version /2.0 >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 80] >>",
+    ]))?
+    defer source.close()
+    assert source.version().major == 2
+    let draft = new()
+    let pages = draft.pages()
+    let _ = pages.append(source, 0)?
+    let result = draft.finish()?
+    defer result.close()
+    assert std.bytes.eq(result.bytes()[0..8], "%PDF-2.0")
+}

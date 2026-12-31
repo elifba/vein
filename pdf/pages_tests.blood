@@ -1,0 +1,246 @@
+namespace x.pdf
+
+// Object numbers start at 1. Compute offsets from the actual bytes of each case.
+priv fn fixture(objects: [str], trailer: str = "", prefix: str = "") -> std.bytes.Bytes {
+    let source = "$prefix%PDF-1.7\n"
+    let count = objects.len() + 1
+    let xref = "xref\n0 $count\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        xref.push_u64_pad_start(source.len(), 10, std.text.Char(48))
+        xref.push(" 00000 n \n")
+        source.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = source.len()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(source)
+    bytes.push_str(xref)
+    bytes.push_str("trailer\n<< /Size $count /Root 1 0 R $trailer >>\nstartxref\n$start\n%%EOF\n")
+    bytes
+}
+
+priv const CATALOG: str = "<< /Type /Catalog /Pages 2 0 R >>"
+priv const EMPTY_TREE: str = "<< /Type /Pages /Kids [] /Count 0 >>"
+
+priv fn one_page(attributes: str) -> std.bytes.Bytes {
+    fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 300 500] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R $attributes >>",
+    ])
+}
+
+test "page sizes use inherited boxes, page units, rotation and the visible intersection" {
+    let input = fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [300 500 0 0] /Resources << >> /CropBox 5 0 R /Rotate -270 >>",
+        "<< /Type /Page /Parent 2 0 R /UserUnit 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /CropBox [310 10 410 220] /Rotate -90 >>",
+        "[20 50 7 0 R 600]",
+        "2.0",
+        "310.00000000000001",
+    ])
+    let doc = open(move input)?
+    defer doc.close()
+    let pages = doc.pages()
+    assert pages.len() == 2
+    let a = pages.first()?
+    assert a.index() == 0
+    assert a.user_unit() == 2.0 && a.rotation() == 90
+    assert a.media_box().x1 == 300.0 && a.crop_box().y1 == 600.0
+    assert a.visible_size() == Size { width: 900.0, height: 560.0 }
+    let b = pages.get(-1)?
+    assert b.index() == 1 && pages.last()?.index() == 1
+    assert b.rotation() == 270 && b.user_unit() == 1.0
+    assert b.visible_size() == Size { width: 500.0, height: 300.0 }
+    assert pages.get(-2)?.index() == 0
+    assert (try pages.get(-3)) is .Err(.BadIndex { .. })
+    assert (try pages.get(2)) is .Err(.BadIndex { .. })
+}
+
+test "an empty tree has no first or last page" {
+    let doc = open(fixture([CATALOG, EMPTY_TREE]))?
+    defer doc.close()
+    assert doc.pages().len() == 0
+    assert (try doc.pages().first()) is .Err(.BadIndex { .. })
+    assert (try doc.pages().last()) is .Err(.BadIndex { .. })
+}
+
+test "both ends of a one-page document agree and extreme indexes fail" {
+    let doc = open(one_page("/Rotate 360"))?
+    defer doc.close()
+    let pages = doc.pages()
+    assert pages.first()?.index() == pages.last()?.index()
+    assert pages.get(0)?.rotation() == 0
+    assert pages.get(-1)?.media_box() == pages.first()?.crop_box()
+    assert (try pages.get(std.i64.MIN)) is .Err(.BadIndex { .. })
+    assert (try pages.get(std.i64.MAX)) is .Err(.BadIndex { .. })
+}
+
+test "reading a page preserves the original byte sequence" {
+    let input = one_page("/MediaBox [10.125 20 60.125 70] /UserUnit 1.5")
+    let original = input.view_of().to_vec()
+    let doc = open(move input)?
+    errdefer doc.close()
+    assert doc.pages().first()?.visible_size() == Size { width: 75.0, height: 75.0 }
+    assert std.bytes.eq(original, doc.bytes())
+    let output = doc.into_bytes()
+    assert std.bytes.eq(original, output.view_of())
+}
+
+test "a broken page fails at lookup without preventing access to its neighbor" {
+    let doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 60] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 1 2] >>",
+    ]))?
+    defer doc.close()
+    assert doc.pages().len() == 2
+    assert (try doc.pages().last()) is .Err(.Malformed { page: .Some(1), .. })
+    assert doc.pages().first()?.visible_size().width == 40.0
+}
+
+test "a corrupt drawing allows geometry queries but fails at finish" {
+    let doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 20 30] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+        "<< /Length 3 /Filter /FlateDecode >>\nstream\nbad\nendstream",
+    ]))?
+    defer doc.close()
+    assert doc.pages().first()?.visible_size() == Size { width: 20.0, height: 30.0 }
+    assert doc.pages().last()?.visible_size() == doc.pages().first()?.visible_size()
+    assert finish_err(doc.draft()?)? is .Malformed { .. }
+}
+
+test "invalid geometry fails before exposing a display size" {
+    for bad in ["/UserUnit 0", "/UserUnit -3", "/Rotate 45", "/MediaBox [0 0 0 20]", "/CropBox [0 0 /X 5]"] {
+        let doc = open(one_page(bad))?
+        defer doc.close()
+        assert (try doc.pages().first()) is .Err(.Malformed { page: .Some(0), .. })
+    }
+}
+
+test "missing optional values and fractional operands follow PDF number syntax" {
+    let doc = open(one_page("/UserUnit .5 /CropBox null /MediaBox [-.5 -1. +3.5 9.]"))?
+    defer doc.close()
+    let page = doc.pages().first()?
+    assert page.visible_size() == Size { width: 2.0, height: 5.0 }
+}
+
+test "bad page counts fail at open" {
+    let data = fixture([CATALOG, "<< /Type /Pages /Kids [] /Count 1 >>"])
+    let doc = open(move data) catch {
+        Error.Malformed { .. } => return
+        e => fail e
+    }
+    doc.close()
+    assert false
+}
+
+test "signature fields, permissions and encryption stop open" {
+    let inputs: Vec<std.bytes.Bytes> = [
+        fixture([CATALOG, EMPTY_TREE], "/Encrypt 3 0 R"),
+        fixture(["<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 3 0 R >> >>", EMPTY_TREE, "<< /Type /Sig >>"]),
+        fixture(["<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 1 /Fields [] >> >>", EMPTY_TREE]),
+        fixture([
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>", EMPTY_TREE,
+            "<< /Fields [4 0 R] >>", "<< /Kids [5 0 R] >>", "<< /FT /Sig /V << /Type /Sig >> >>",
+        ]),
+    ]
+    for input in move inputs {
+        let doc = open(move input) catch {
+            Error.Unsupported { .. } => continue
+            e => fail e
+        }
+        doc.close()
+        assert false
+    }
+}
+
+test "a cyclic field tree is malformed" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [3 0 R] >> >>",
+        EMPTY_TREE,
+        "<< /Kids [3 0 R] >>",
+    ])) catch {
+        Error.Malformed { .. } => return
+        e => fail e
+    }
+    doc.close()
+    assert false
+}
+
+test "opening stops when the field nesting limit is exhausted" {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [3 0 R] >> >>",
+        EMPTY_TREE,
+    ]
+    for i in 0..66 { objects.push("<< /Kids [${i + 4} 0 R] >>") }
+    objects.push("<< /FT /Tx /T (Deep) >>")
+    let doc = open(fixture(objects.view_of())) catch {
+        Error.Limit { .. } => return
+        e => fail e
+    }
+    doc.close()
+    assert false
+}
+
+test "ordinary fields do not trigger signature rejection" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 0 /Fields [3 0 R] >> >>",
+        EMPTY_TREE,
+        "<< /FT /Tx /T (Example) /V (/FT /Sig) >>",
+    ]))?
+    doc.close()
+}
+
+test "signed indexes select the same position from either end" (seed: u64) {
+    verify.property(seed: seed, trials: 128) { mut t =>
+        let length = t.uint_span(1, pdf.MAX_PAGES)
+        let offset = t.pick(length)
+        let forward = position(offset.to_i64(), length) ?? length
+        let backward = position(offset.to_i64() - length.to_i64(), length) ?? length
+        forward == offset && backward == offset
+    }
+}
+
+test "open rejects duplicate signature keys and non-integer SigFlags" {
+    let malformed: Vec<std.bytes.Bytes> = [
+        fixture(["<< /Type /Catalog /Pages 2 0 R /Perms null /Perms << /DocMDP 3 0 R >> >>", EMPTY_TREE, "<< /Type /Sig >>"]),
+        fixture(["<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 0 /SigFlags 3 /Fields [] >> >>", EMPTY_TREE]),
+        fixture(["<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /Fields [3 0 R] >> >>", EMPTY_TREE, "<< /FT /Sig >>"]),
+        fixture(["<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags (bad) /Fields [] >> >>", EMPTY_TREE]),
+    ]
+    for input in move malformed {
+        let doc = open(move input) catch {
+            Error.Malformed { .. } => continue
+            e => fail e
+        }
+        doc.close()
+        assert false
+    }
+}
+
+test "open rejects a field carrying a signature value without FT" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [3 0 R] >> >>",
+        EMPTY_TREE,
+        "<< /V << /Type /Sig /ByteRange [0 1 2 3] >> >>",
+    ])) catch {
+        Error.Unsupported { .. } => return
+        e => fail e
+    }
+    doc.close()
+    assert false
+}
+
+test "page value supports equality and formatting" {
+    let doc = open(one_page(""))?
+    defer doc.close()
+    let a = doc.pages().first()?
+    let b = doc.pages().last()?
+    assert a == b
+    assert "$a".len() > 0
+}

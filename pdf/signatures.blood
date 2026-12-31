@@ -1,0 +1,73 @@
+namespace x.pdf
+
+priv const MAX_FIELD_VISITS: u64 = 65_536
+
+// Inspect the catalog and field tree without touching page content or embedded files.
+priv fn check_signatures(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId) fails { Error } {
+    if strict_doc_entry(data, mut doc, root, "Perms")? is .Some(_) {
+        fail unsupported("document permissions")
+    }
+    let .Some(form) = strict_doc_entry(data, mut doc, root, "AcroForm")? else { return }
+    if !(pdf.arena_get(doc.arena, form) is .Dict { .. }) { fail invalid("invalid /AcroForm") }
+    if strict_doc_entry(data, mut doc, form, "SigFlags")? is .Some(flags) {
+        match pdf.arena_get(doc.arena, flags) {
+            .Int(0) => {},
+            .Int(_) => fail unsupported("signature flags"),
+            _ => fail invalid("invalid /SigFlags"),
+        }
+    }
+    if strict_doc_entry(data, mut doc, form, "Fields")? is .Some(fields) {
+        let seen: Set<pdf.ObjId> = Set.new()
+        check_fields(data, mut doc, fields, mut seen, 0)?
+    }
+}
+
+priv fn check_fields(
+    data: [u8], mut doc: pdf.Doc, fields: pdf.ObjId, mut seen: Set<pdf.ObjId>, depth: u64,
+) fails { Error } {
+    if depth > pdf.MAX_DEPTH { fail failure(.DepthLimitExceeded, .None) }
+    let .Array { start, len } = pdf.arena_get(doc.arena, fields) else {
+        fail invalid("invalid field list")
+    }
+    for i in 0..len.to_u64() {
+        if seen.len() >= MAX_FIELD_VISITS { fail limit("form fields") }
+        let ref = doc.arena.items()[start.to_u64() + i]
+        let field = pdf.resolve_obj(data, mut doc, ref) catch { e => fail failure(e, .None) }
+        if !seen.insert(field) { fail invalid("repeated form field") }
+        if !(pdf.arena_get(doc.arena, field) is .Dict { .. }) {
+            fail invalid("invalid form field")
+        }
+        if strict_doc_entry(data, mut doc, field, "FT")? is .Some(kind) {
+            if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), kind, "Sig") {
+                fail unsupported("signature field")
+            }
+        }
+        if strict_doc_entry(data, mut doc, field, "Type")? is .Some(kind) {
+            let objstm = doc.objstm_pool.view_of()
+            if pdf.obj_is_name(data, doc.arena, objstm, kind, "Sig") ||
+                pdf.obj_is_name(data, doc.arena, objstm, kind, "DocTimeStamp") {
+                fail unsupported("signature field")
+            }
+        }
+        if strict_doc_entry(data, mut doc, field, "ByteRange")? is .Some(_) {
+            fail unsupported("signature field")
+        }
+        if strict_doc_entry(data, mut doc, field, "V")? is .Some(val) {
+            if pdf.arena_get(doc.arena, val) is .Dict { .. } {
+                if strict_doc_entry(data, mut doc, val, "Type")? is .Some(vt) {
+                    let objstm = doc.objstm_pool.view_of()
+                    if pdf.obj_is_name(data, doc.arena, objstm, vt, "Sig") ||
+                        pdf.obj_is_name(data, doc.arena, objstm, vt, "DocTimeStamp") {
+                        fail unsupported("signature field")
+                    }
+                }
+                if strict_doc_entry(data, mut doc, val, "ByteRange")? is .Some(_) {
+                    fail unsupported("signature field")
+                }
+            }
+        }
+        if strict_doc_entry(data, mut doc, field, "Kids")? is .Some(kids) {
+            check_fields(data, mut doc, kids, mut seen, depth + 1)?
+        }
+    }
+}

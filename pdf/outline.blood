@@ -1,0 +1,186 @@
+namespace x.pdf
+
+/// Preorder, with depth zero for top-level headings. None denotes a grouping heading.
+@derive(Eq, Show)
+pub struct Heading {
+    pub title: str,
+    pub page: Option<i64>,
+    pub depth: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Destination {
+    priv ref: u64,
+    priv occurrence: u64,
+}
+
+priv fn outline_entries(g: Graph) -> Vec<(u64, u64)> fails { Error } {
+    let todo: Vec<(u64, u64)> = []
+    let root = lookup(g, g.root, "Outlines")
+    if root != 0 { expect_dict(g, root, "outline root")? }
+    todo.push((lookup(g, root, "First"), 0))
+    let seen: Set<u64> = Set.new()
+    let out: Vec<(u64, u64)> = []
+    while todo.try_pop() is .Some((node, depth)) {
+        if node == 0 { continue }
+        if depth >= pdf.MAX_DEPTH || seen.len() >= 65_536 { fail limit("outline traversal") }
+        if !seen.insert(node) { fail invalid("outline cycle") }
+        expect_dict(g, node, "outline item")?
+        out.push((node, depth))
+        todo.push((lookup(g, node, "Next"), depth))
+        todo.push((lookup(g, node, "First"), depth + 1))
+    }
+    out
+}
+
+priv fn local_dest(g: Graph, node: u64) -> u64 fails { Error } {
+    let action = lookup(g, node, "A")
+    let dest = lookup(g, node, "Dest")
+    if action == 0 { return dest }
+    if dest != 0 { fail invalid("conflicting destinations") }
+    expect_dict(g, action, "outline action")?
+    if named(g, lookup(g, action, "S"), "GoTo") { lookup(g, action, "D") } else { 0 }
+}
+
+priv fn prune_destinations(mut g: Graph, retained: Set<u64>) fails { Error } {
+    for pair in outline_entries(g)? {
+        let (node, _) = pair
+        if lost_target(g, local_dest(g, node)?, retained)? {
+            put(mut g, node, "Dest", 0)?
+            put(mut g, node, "A", 0)?
+        }
+    }
+}
+
+priv fn heading_page(
+    data: [u8], mut doc: pdf.Doc, node: pdf.ObjId, pages: Map<u32, i64>,
+) -> Option<i64> fails { Error } {
+    let dest = strict_doc_entry(data, mut doc, node, "Dest")?
+    if strict_doc_entry(data, mut doc, node, "A")? is .Some(action) {
+        if dest is .Some(_) { fail invalid("conflicting destinations") }
+        let .Some(s) = strict_doc_entry(data, mut doc, action, "S")? else { fail invalid("outline action") }
+        let .Name(name) = pdf.arena_get(doc.arena, s) else { fail invalid("outline action") }
+        if !std.bytes.eq(span_bytes(data, doc, name), "GoTo") { return .None }
+        dest = strict_doc_entry(data, mut doc, action, "D")?
+        if dest is .None { fail invalid("missing outline destination") }
+    }
+    let .Some(id) = dest else { return .None }
+    let target = pdf.arena_get(doc.arena, id)
+    if target is .Name(_) || target is .Str(_) { fail unsupported("named destination") }
+    let .Array { start, len } = target else { fail invalid("outline destination") }
+    if len < 2 { fail invalid("outline destination") }
+    let ref = doc.arena.items()[start.to_u64()]
+    let .Ref { num, .. } = pdf.arena_get(doc.arena, ref) else { fail invalid("outline page reference") }
+    let page = pdf.resolve_obj(data, mut doc, ref) catch { e => fail failure(e, .None) }
+    if !(pdf.arena_get(doc.arena, page) is .Dict { .. }) { fail invalid("outline page") }
+    let .Some(index) = pages.get_cloned(num) else { fail invalid("unknown outline page") }
+    .Some(index)
+}
+
+priv fn read_headings(data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo]) -> Vec<Heading> fails { Error } {
+    let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    let .Some(tree) = strict_doc_entry(data, mut doc, root, "Outlines")? else { return [] }
+    if !(pdf.arena_get(doc.arena, tree) is .Dict { .. }) { fail invalid("outline root") }
+    let pages: Map<u32, i64> = Map.with_capacity(index.len())
+    for i in 0..index.len() { pages.insert(index[i].obj_num, i.to_i64()) }
+    let todo: Vec<(Option<pdf.ObjId>, u64)> = [(strict_doc_entry(data, mut doc, tree, "First")?, 0)]
+    let seen: Set<pdf.ObjId> = Set.new()
+    let out: Vec<Heading> = []
+    let remaining = pdf.MAX_STREAM_DECODE
+    while todo.try_pop() is .Some((entry, depth)) {
+        let .Some(node) = entry else { continue }
+        if depth >= pdf.MAX_DEPTH || seen.len() >= 65_536 { fail limit("outline traversal") }
+        if !seen.insert(node) { fail invalid("outline cycle") }
+        let .Some(id) = strict_doc_entry(data, mut doc, node, "Title")? else { fail invalid("outline title") }
+        let .Str(span) = pdf.arena_get(doc.arena, id) else { fail invalid("outline title") }
+        let bytes = span_bytes(data, doc, span)
+        if bytes.len() > remaining { fail limit("outline text") }
+        remaining -= bytes.len()
+        let title = pdf_text(bytes)?
+        let page = heading_page(data, mut doc, node, pages)?
+        out.push(Heading { title: move title, page, depth })
+        todo.push((strict_doc_entry(data, mut doc, node, "Next")?, depth))
+        todo.push((strict_doc_entry(data, mut doc, node, "First")?, depth + 1))
+    }
+    out
+}
+
+pub fn Document.outline(doc: Document) -> Vec<Heading> fails { Error } {
+    let data = doc.bytes()
+    let index = doc.index.view_of()
+    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Vec<Heading>, Error> {
+        try read_headings(data, mut reader, index)
+    })
+    match move result {
+        .Ok(headings) => move headings,
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn write_headings(mut g: Graph, order: [Slot], headings: [Heading]) -> Vec<Destination> fails { Error } {
+    if headings.len() > 65_536 { fail limit("outline entries") }
+    let root = g.root
+    let destinations: Vec<Destination> = []
+    if headings.len() == 0 {
+        put(mut g, root, "Outlines", 0)?
+        return move destinations
+    }
+    let kind = add(mut g, .Name("Outlines"))
+    let outline = indirect(mut g, .Dict([Field { key: "Type", value: kind }]))
+    let fit = add(mut g, .Name("Fit"))
+    let ancestors: Vec<(u64, u64)> = [(outline, 0)]
+    let remaining = pdf.MAX_STREAM_DECODE
+    for i in 0..headings.len() {
+        let h = headings[i]
+        if h.depth >= ancestors.len() || h.depth >= pdf.MAX_DEPTH { fail request("invalid heading depth") }
+        if h.title.len() > remaining { fail limit("outline text") }
+        remaining -= h.title.len()
+        while ancestors.len() > h.depth + 1 {
+            let .Some((prev, first)) = ancestors.try_pop() else { fail invalid("outline parent") }
+            if i > first + 1 {
+                let count = add(mut g, .Scalar("${i - first - 1}"))
+                put(mut g, prev, "Count", count)?
+            }
+        }
+        let (parent, _) = ancestors[h.depth]
+        let title = add(mut g, .Text(encode_text(h.title)?))
+        let node = indirect(mut g, .Dict([
+            Field { key: "Title", value: title }, Field { key: "Parent", value: parent },
+        ]))
+        if h.page is .Some(page) {
+            let index = position(page, order.len())?
+            let ref = add(mut g, .Null)
+            destinations.push(Destination { ref, occurrence: order[index].occurrence })
+            let dest = add(mut g, .List([ref, fit]))
+            put(mut g, node, "Dest", dest)?
+        }
+        let last = lookup(g, parent, "Last")
+        if last == 0 {
+            put(mut g, parent, "First", node)?
+        } else {
+            put(mut g, last, "Next", node)?
+            put(mut g, node, "Prev", last)?
+        }
+        put(mut g, parent, "Last", node)?
+        ancestors.push((node, i))
+    }
+    for i in 0..ancestors.len() {
+        let (node, first) = ancestors[i]
+        let n = if i == 0 { headings.len() } else { headings.len() - first - 1 }
+        if n != 0 {
+            let count = add(mut g, .Scalar("$n"))
+            put(mut g, node, "Count", count)?
+        }
+    }
+    put(mut g, root, "Outlines", outline)?
+    move destinations
+}
+
+pub fn Draft.set_outline(mut draft: Draft, headings: [Heading]) fails { Error } {
+    let order = draft.work[0].order.view_of()
+    let destinations = write_headings(mut draft.work[0].graph, order, headings)?
+    draft.work[0].destinations = move destinations
+    if headings.len() > 0 { draft.require_version(Version { major: 1, minor: 2 })? }
+    draft.work[0].dirty = true
+}

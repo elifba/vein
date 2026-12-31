@@ -1,0 +1,1293 @@
+namespace x.pdf
+
+priv fn linked(commands: str = "q /Frame Do Q") -> std.bytes.Bytes {
+    fixture([
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /P (Leaf ) /S /D >>] >> >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /Resources << /XObject << /Frame 8 0 R >> >> /MediaBox [0 0 100 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [6 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] >>",
+        "<< /Length ${commands.len()} >>\nstream\n$commands\nendstream",
+        "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [0 0 10 10] /Dest [4 0 R /Fit] >>",
+        "<< /Type /Annot /Subtype /Link /P 4 0 R /Rect [0 0 10 10] /Dest [3 0 R /Fit] >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 200] /Resources << >> /Length 40 >>\nstream\n0 G 20.1234567890123456789 5 m 90 80 l S\nendstream",
+    ])
+}
+
+test "a repeated page keeps its own link and points to the first surviving destination" {
+    let source = open(linked())?
+    defer source.close()
+    let draft = source.select([-1, 0, -1])?
+    let result = draft.finish()?
+    defer result.close()
+    assert result.pages().len() == 3
+    let g = editable(result)?
+    let expected: [u64; 3] = [1, 0, 1]
+    for i in 0..3 {
+        let page = g.leaves[i]
+        let link = items(g, lookup(g, page, "Annots"))?[0]
+        assert lookup(g, link, "P") == page
+        assert items(g, lookup(g, link, "Dest"))?[0] == g.leaves[expected[i]]
+    }
+    assert g.leaves[0] != g.leaves[2]
+}
+
+test "two invocations of the same Form use independent paint" {
+    let doc = open(linked("q /Frame Do Q q /Frame Do Q"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.last()?
+    let paths = page.paths()?
+    let path = paths.last()?
+    assert paths.len() == 2 && path.calls[0].occurrence == 1
+    let red = Paint.stroke_color(path, RGB { red: 255, green: 0, blue: 0 })?
+    page.apply([move red])?
+    let result = draft.finish()?
+    defer result.close()
+    let second = result.draft()?
+    let edited = second.pages()
+    let leaf = edited.last()?
+    let after = leaf.paths()?
+    let first = after.first()?.calls[0].resource.clone()
+    let last = after.last()?.calls[0].resource.clone()
+    assert first == "Frame" && last != first
+    let g = editable(result)?
+    let resources = lookup(g, g.leaves[1], "Resources")
+    let objects = lookup(g, resources, "XObject")
+    let original = decoded(g, lookup(g, objects, first), 256)?
+    let painted = decoded(g, lookup(g, objects, last), 256)?
+    assert std.bytes.eq(original, "0 G 20.1234567890123456789 5 m 90 80 l S")
+    assert std.bytes.find(painted, 0, painted.len(), " RG 20.1234567890123456789") < painted.len()
+}
+
+test "identity and rejected mutations keep bytes and the input usable" {
+    let source = open(one_page(""))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert (try page.rotate(30)) is .Err(.Invalid { .. })
+    page.rotate(90)?
+    page.rotate(-90)?
+    let result = draft.finish()?
+    defer result.close()
+    assert std.bytes.eq(source.bytes(), result.bytes())
+}
+
+priv fn cache_mark(doc: Document) -> pdf.ArenaMark {
+    doc.cache.with(|mut reader: pdf.Doc| -> pdf.ArenaMark { pdf.arena_mark(reader.arena) })
+}
+
+test "finish keeps the same warm page cache as a fresh read" {
+    let source = open(one_page(""))?
+    defer source.close()
+    let _ = source.pages().first()?
+    let warm = cache_mark(source)
+    let draft = source.draft()?
+    let result = draft.finish()?
+    defer result.close()
+    let before = cache_mark(result)
+    let _ = result.pages().first()?
+    assert cache_mark(result) == before
+    assert before == warm
+}
+
+test "a link to an omitted page has no destination" {
+    let doc = open(linked())?
+    defer doc.close()
+    let draft = doc.select([1])?
+    let result = draft.finish()?
+    defer result.close()
+    let g = editable(result)?
+    let link = items(g, lookup(g, g.leaves[0], "Annots"))?[0]
+    assert lookup(g, link, "P") == g.leaves[0]
+    assert lookup(g, link, "Dest") == 0
+}
+
+test "removing an extra copy can restore the exact input" {
+    let doc = open(linked())?
+    defer doc.close()
+    let draft = doc.select([0, 1, 1])?
+    let pages = draft.pages()
+    pages.remove(-1)?
+    let result = draft.finish()?
+    defer result.close()
+    assert std.bytes.eq(result.bytes(), doc.bytes())
+}
+
+test "finish checks the geometry of every surviving page" {
+    let doc = open(one_page("/Rotate 45"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let result = draft.finish() catch {
+        Error.Malformed { page: .Some(0), .. } => return
+        e => fail e
+    }
+    result.close()
+    assert false
+}
+
+test "a rotation invalidates paint targets on that page" {
+    let doc = open(linked())?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let before = page.paths()?.first()?
+    let width = Paint.line_width(before, 2.0)?
+    page.rotate(90)?
+    assert (try page.apply([move width])) is .Err(.Invalid { .. })
+}
+
+test "a resource inherited by a nested Form retains its original binding" {
+    let commands = "/Line Do /Group Do"
+    let drawing = "0 G 1 1 m 8 8 l S"
+    let group = "q 1 0 0 1 10 0 cm /Line Do Q"
+    let bytes = fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Line 5 0 R /Group 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length ${commands.len()} >>\nstream\n$commands\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >> /Length ${drawing.len()} >>\nstream\n$drawing\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length ${group.len()} >>\nstream\n$group\nendstream",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let first = pages.first()?
+    let paths = first.paths()?
+    assert paths.len() == 2 && paths.last()?.calls.len() == 2
+    let red = Paint.stroke_color(paths.first()?, RGB { red: 255, green: 0, blue: 0 })?
+    first.apply([move red])?
+    let result = draft.finish()?
+    defer result.close()
+    let graph = editable(result)?
+    let resources = lookup(graph, graph.leaves[0], "Resources")
+    let line = lookup(graph, lookup(graph, resources, "XObject"), "Line")
+    assert std.bytes.eq(decoded(graph, line, 256)?, drawing)
+}
+
+test "a repeated Form edit is private and a failed sibling leaves the source usable" {
+    let result = {
+        let source = open(linked())?
+        defer source.close()
+        let selected = source.select([1, 0, 1])?
+        let other = source.draft()?
+        let pages = selected.pages()
+        let page = pages.last()?
+        let paths = page.paths()?
+        assert paths.len() == 1
+        let target = paths.first()?
+        assert target.calls.len() == 1 && target.calls[0].resource == "Frame"
+        let color = RGB { red: 255, green: 0, blue: 0 }
+        let red = Paint.stroke_color(target, color)?
+        let parallel = source.select([1, 0, 1])?
+        let other_pages = parallel.pages()
+        let sibling = other_pages.last()?
+        assert (try sibling.apply([red.clone()])) is .Err(.Invalid { .. })
+        assert (try page.apply([red.clone(), red.clone()])) is .Err(.Invalid { .. })
+        page.apply([red.clone()])?
+        assert (try page.apply([move red])) is .Err(.Invalid { .. })
+        let result = selected.finish()?
+        errdefer result.close()
+        let siblings = other.pages()
+        let annotated = siblings.first()?
+        annotated.rotate(90)?
+        assert rejected(move other)?
+        assert source.pages().len() == 2
+        move result
+    }
+    defer result.close()
+    let g = editable(result)?
+    let a = lookup(g, lookup(g, lookup(g, g.leaves[0], "Resources"), "XObject"), "Frame")
+    let b = lookup(g, lookup(g, lookup(g, g.leaves[2], "Resources"), "XObject"), "Frame")
+    assert a != b
+    let first = decoded(g, a, 1024)?
+    let last = decoded(g, b, 1024)?
+    assert std.bytes.eq(first, "0 G 20.1234567890123456789 5 m 90 80 l S")
+    assert std.bytes.find(last, 0, last.len(), "20.1234567890123456789 5 m 90 80 l S") < last.len()
+}
+
+priv fn rejected(move draft: Draft) -> bool fails { Error } {
+    let bad = draft.finish() catch {
+        Error.Unsupported { .. } => return true
+        e => fail e
+    }
+    bad.close()
+    false
+}
+
+test "edits change one of two independent drafts" {
+    let source = open(one_page(""))?
+    defer source.close()
+    let a = source.draft()?
+    let b = source.draft()?
+    let pages = a.pages()
+    let first = pages.first()?
+    first.rotate(90)?
+    let result = a.finish()?
+    defer result.close()
+    let original = b.finish()?
+    defer original.close()
+    assert result.pages().first()?.visible_size().width == 500.0
+    assert original.pages().first()?.visible_size().width == 300.0
+}
+
+priv fn text_bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+priv fn embedded(names: str, attributes: str) -> std.bytes.Bytes {
+    fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [$names] >> >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 30 30] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Filespec /F (note) /EF << /F 5 0 R >> >>",
+        "<< /Type /EmbeddedFile $attributes /Length 3 >>\nstream\nold\nendstream",
+    ])
+}
+
+test "replacing one file cannot change a shared file specification under another key" {
+    let doc = open(embedded("(a) 4 0 R (b) 4 0 R", ""))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let files = draft.attachments()
+    assert (try files.replace("a", text_bytes("new"))) is .Err(.Unsupported { .. })
+    files.remove("a")?
+    let result = draft.finish()?
+    defer result.close()
+    assert std.bytes.eq(result.attachments()?.get("b")?, "old")
+}
+
+test "a width override follows the graphics state that resets it" {
+    let commands = "q 1 w /Wide gs 1 1 m 8 8 l S Q 0 0 1 1 re f"
+    let doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /Wide << /LW 3 >> >> >> /Contents 4 0 R >>",
+        "<< /DL ${commands.len()} /Length ${commands.len()} >>\nstream\n$commands\nendstream",
+    ]))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let paths = page.paths()?
+    let width = Paint.line_width(paths.first()?, 5.0)?
+    page.apply([move width])?
+    let result = draft.finish()?
+    defer result.close()
+    let g = editable(result)?
+    let content = lookup(g, g.leaves[0], "Contents")
+    let data = decoded(g, content, 256)?
+    let gs = std.bytes.find(data, 0, data.len(), "/Wide gs")
+    assert std.bytes.find(data, gs, data.len(), " w 1 1 m") < data.len()
+    assert lookup(g, content, "DL") == 0
+    assert (try Paint.line_width(paths.last()?, 5.0)) is .Err(.Invalid { .. })
+}
+
+test "editing requires complete paths and unambiguous paint operands" {
+    for commands in [
+        "q 5 0 G 1 1 m 8 8 l S Q", "q /Bad G 1 1 m 8 8 l S Q", "q [1 >> 1 d Q",
+        "1 1 m 0 G 8 8 l S", "1 1 m 8 8 l", "8 8 l S", "0 0 1 1 re W 1 2 l S",
+    ] {
+        let doc = open(linked(commands))?
+        defer doc.close()
+        let draft = doc.draft()?
+        let pages = draft.pages()
+        let page = pages.first()?
+        assert (try page.paths()) is .Err(.Malformed { .. })
+    }
+}
+
+test "draft rejects duplicate decoded dictionary keys" {
+    for fields in ["/Foo 1 /F#6Fo 2", "/A 1 /B 2 /C 3 /D 4 /E 5 /F 6 /G 7 /H 8 /I 9 /Foo 1 /F#6Fo 2"] {
+        let doc = open(one_page(fields))?
+        defer doc.close()
+        assert (try doc.draft()) is .Err(.Malformed { .. })
+    }
+}
+
+test "the trace budget includes repeated marker names" {
+    let commands = "/Tag /Caption BDC 0 0 1 1 re f 1 1 1 1 re f EMC"
+    let doc = open(linked(commands))?
+    defer doc.close()
+    let g = editable(doc)?
+    let content = lookup(g, g.leaves[0], "Contents")
+    let trace = Trace {
+        frames: [], chains: [], path: [], rows: [], targets: [], dict_cache: std.BTreeMap.new(),
+        inf_scratch: std.compress.deflate.InflateScratch.new(),
+        remaining: commands.len() + 7, visits: 100,
+    }
+    let span = Span { start: 0, end: 0 }
+    assert (try walk_stream(g, mut trace, content, 0, std.u64.MAX, "", span, "")) is .Err(.Limit { .. })
+    assert trace.rows.len() == 1
+}
+
+test "external stream data cannot be read or replaced as inline content" {
+    let doc = open(embedded("(a) 4 0 R", "/F (external)"))?
+    defer doc.close()
+    assert (try doc.attachments()?.get("a")) is .Err(.Unsupported { .. })
+    let draft = doc.draft()?
+    let files = draft.attachments()
+    assert (try files.replace("a", text_bytes("new"))) is .Err(.Unsupported { .. })
+}
+
+test "a compressed stream over its decode budget reports a limit" {
+    let graph = empty_graph(1, 7)
+    let dict = add(mut graph, .Dict([]))
+    let content: Vec<u8> = Vec.filled(512, 97u8)
+    let id = stream(mut graph, dict, move content)?
+    assert named(graph, lookup(graph, id, "Filter"), "FlateDecode")
+    assert (try decoded(graph, id, 511)) is .Err(.Limit { .. })
+    assert decoded(graph, id, 512)?.len() == 512
+}
+
+test "attachments stay ordered and independent across replacement and removal" {
+    let doc = open(one_page(""))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let files = draft.attachments()
+    files.add("b", "text/plain", text_bytes("two"))?
+    files.add("a", "text/plain", text_bytes("one"))?
+    assert (try files.add("b", "text/plain", text_bytes(""))) is .Err(.Invalid { .. })
+    let first = draft.finish()?
+    defer first.close()
+    let keys = first.attachments()?.names()
+    assert keys.len() == 2 && keys[0] == "a" && keys[1] == "b"
+    let next = first.draft()?
+    let edits = next.attachments()
+    edits.replace("b", text_bytes("edited"))?
+    edits.remove("a")?
+    let second = next.finish()?
+    defer second.close()
+    let read = second.attachments()?
+    assert (try read.get("a")) is .Err(.Missing { .. })
+    assert std.bytes.eq(read.get("b")?, "edited")
+    assert std.bytes.eq(first.attachments()?.get("b")?, "two")
+}
+
+test "draft rejects a signature outside the current page tree" {
+    let bytes = fixture([CATALOG, EMPTY_TREE, "<< /Hidden << /ByteRange [0 12 23 34] >> >>"])
+    let doc = open(move bytes)?
+    defer doc.close()
+    assert (try doc.draft()) is .Err(.Unsupported { .. })
+}
+
+test "signature detection checks dictionaries and ignores text" {
+    for object in ["<< /Type /Sig >>", "<< /Type /DocTimeStamp >>", "[<< /FT /Sig >>]"] {
+        let doc = open(fixture([CATALOG, EMPTY_TREE, object.clone()]))?
+        defer doc.close()
+        assert (try doc.draft()) is .Err(.Unsupported { .. })
+    }
+    let plain = open(one_page("/Text (/Type /Sig /ByteRange [0 1 1 2])"))?
+    defer plain.close()
+    let _ = plain.draft()?
+}
+
+priv fn raw_fixture(objects: [str], size: u64, trailer: str = "") -> std.bytes.Bytes {
+    let source = "%PDF-1.7\n"
+    let count = objects.len() + 1
+    let xref = "xref\n0 $count\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        xref.push_u64_pad_start(source.len(), 10, std.text.Char(48))
+        xref.push(" 00000 n \n")
+        source.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = source.len()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(source)
+    bytes.push_str(xref)
+    bytes.push_str("trailer\n<< /Size $size /Root 1 0 R $trailer >>\nstartxref\n$start\n%%EOF\n")
+    bytes
+}
+
+priv fn stream_obj(dict_extra: str, raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< $dict_extra /Length ${raw.len()} >>\nstream\n")
+    out.push_bytes(raw)
+    out.push_str("\nendstream")
+    out
+}
+
+priv fn fixture_bytes(objects: [std.bytes.Bytes], version: str = "1.7") -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("%PDF-$version\n")
+    let count = objects.len() + 1
+    let xref = "xref\n0 $count\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        xref.push_u64_pad_start(body.len(), 10, std.text.Char(48))
+        xref.push(" 00000 n \n")
+        body.push_str("${i + 1} 0 obj\n")
+        body.push_bytes(objects[i].view_of())
+        body.push_str("\nendobj\n")
+    }
+    let start = body.len()
+    body.push_str(xref)
+    body.push_str("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    body
+}
+
+priv fn str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+test "placements, index, reorder, fill_color, and Paths.next cover public API" {
+    let doc = open(linked("q 0 g 0 0 5 5 re f Q q 0 0 1 1 re B Q"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    {
+        let pages = draft.pages()
+        assert pages.first()?.index() == 0
+        assert pages.last()?.index() == 1
+        assert (try pages.reorder([0])) is .Err(.Invalid { .. })
+        assert (try pages.reorder([0, 0])) is .Err(.Invalid { .. })
+        pages.reorder([-1, 0])?
+    }
+    let p1 = draft.placements()
+    assert p1.len() == 2
+    assert p1[0] == Placement { index: 0, instance: .Some(0), original: .Some(1), occurrence: 1 }
+    assert "${p1[0]}".len() > 0
+    {
+        let pages = draft.pages()
+        pages.reorder([1, 0])?
+    }
+    let restored = draft.finish()?
+    defer restored.close()
+    assert std.bytes.eq(restored.bytes(), doc.bytes())
+
+    let d2 = doc.draft()?
+    let ps = d2.pages()
+    let pg = ps.first()?
+    let paths = pg.paths()?
+    let count: u64 = 0
+    let first_path: Option<Path> = .None
+    let second_path: Option<Path> = .None
+    while paths.next() is .Some(p) {
+        if count == 0 { first_path = .Some(move p) } else { second_path = .Some(move p) }
+        count += 1
+    }
+    assert count == 2
+    let .Some(fp) = first_path else { assert false; return }
+    let .Some(sp) = second_path else { assert false; return }
+    let blue = RGB { red: 0, green: 0, blue: 255 }
+    assert blue == RGB { red: 0, green: 0, blue: 255 } && "$blue".len() > 0
+    let inv = Invocation { resource: "F", occurrence: 0, marker: "M" }
+    assert inv == Invocation { resource: "F", occurrence: 0, marker: "M" } && "$inv".len() > 0
+    assert (try Paint.stroke_color(fp, blue)) is .Err(.Invalid { .. })
+    let f1 = Paint.fill_color(fp, blue)?
+    let f2 = Paint.fill_color(sp, blue)?
+    pg.apply([move f1, move f2])?
+    let out = d2.finish()?
+    defer out.close()
+    let g = editable(out)?
+    let data = decoded(g, lookup(g, g.leaves[0], "Contents"), 256)?
+    assert std.bytes.find(data, 0, data.len(), "0.0 0.0 1.0 rg") < data.len()
+    assert std.bytes.find(data, 0, data.len(), "q 0.0 0.0 1.0 rg 0 0 1 1 re B Q") < data.len()
+}
+
+priv fn finish_err(move draft: Draft) -> Error fails { Error } {
+    let bad = draft.finish() catch { e => return e }
+    bad.close()
+    fail invalid("expected finish failure")
+}
+
+test "empty finish, clipped wrap, non-link annot, GoTo strip, and reorder guards" {
+    let doc = open(one_page(""))?
+    defer doc.close()
+    let empty = doc.draft()?
+    {
+        let pages = empty.pages()
+        pages.remove(0)?
+    }
+    assert finish_err(move empty)? is .Invalid { .. }
+
+    let clipped = open(linked("0 0 10 10 re W f"))?
+    defer clipped.close()
+    let cd = clipped.draft()?
+    let cp = cd.pages()
+    let cpg = cp.first()?
+    let cpath = cpg.paths()?.first()?
+    let cfill = Paint.fill_color(cpath, RGB { red: 255, green: 0, blue: 0 })?
+    assert (try cpg.apply([move cfill])) is .Err(.Unsupported { .. })
+
+    let nonlink = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 5 5] >>",
+    ]))?
+    defer nonlink.close()
+    let nd = nonlink.select([0, 0])?
+    assert finish_err(move nd)? is .Unsupported { .. }
+
+    let goto_doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [0 0 5 5] /A << /S /GoTo /D [4 0 R /Fit] >> >>",
+    ]))?
+    defer goto_doc.close()
+    let gd = goto_doc.select([0])?
+    let gr = gd.finish()?
+    defer gr.close()
+    let gg = editable(gr)?
+    let link = items(gg, lookup(gg, gg.leaves[0], "Annots"))?[0]
+    assert lookup(gg, link, "A") == 0
+
+    let with_field = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /FT /Tx /T (Name) >>",
+    ]))?
+    defer with_field.close()
+    let fd = with_field.select([0, 0])?
+    assert finish_err(move fd)? is .Unsupported { .. }
+
+    let empty_form = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]))?
+    defer empty_form.close()
+    let ef_draft = empty_form.select([0, 0])?
+    let ef_res = ef_draft.finish()?
+    defer ef_res.close()
+    assert ef_res.pages().len() == 2
+
+    let tagged = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot << >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]))?
+    defer tagged.close()
+    let td = tagged.select([0, 0])?
+    assert finish_err(move td)? is .Unsupported { .. }
+}
+
+test "page labels remap accurately and reject null rules" {
+    let doc = open(linked())?
+    defer doc.close()
+    let draft = doc.select([-1, 0, -1])?
+    let result = draft.finish()?
+    defer result.close()
+    let g = editable(result)?
+    let labels = lookup(g, g.root, "PageLabels")
+    let nums = items(g, lookup(g, labels, "Nums"))?
+    assert nums.len() == 4
+    assert unsigned(g, nums[0])? == 0
+    assert unsigned(g, lookup(g, nums[1], "St"))? == 2
+    assert unsigned(g, nums[2])? == 1
+    assert unsigned(g, lookup(g, nums[3], "St"))? == 1
+
+    let bad = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 null] >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]))?
+    defer bad.close()
+    let bd = bad.select([0, 0])?
+    assert finish_err(move bd)? is .Malformed { .. }
+}
+
+test "X01: sparse /Size does not exhaust arena and objects past /Size are scanned" {
+    let sparse = open(raw_fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ], 2_000_000))?
+    defer sparse.close()
+    for _ in 0..4 {
+        let d = sparse.draft()?
+        let r = d.finish()?
+        r.close()
+    }
+
+    let beyond = raw_fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Sig >>",
+    ], 2)
+    let doc = open(move beyond)?
+    defer doc.close()
+    assert (try doc.draft()) is .Err(.Unsupported { .. })
+
+    let garbage_tag = "UNREACHABLE_MARKER_XYZ"
+    let with_dead = fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Length ${garbage_tag.len()} >>\nstream\n$garbage_tag\nendstream",
+    ])
+    let wd = open(move with_dead)?
+    defer wd.close()
+    let wdraft = wd.draft()?
+    let wp = wdraft.pages()
+    let wfirst = wp.first()?
+    wfirst.rotate(90)?
+    let wout = wdraft.finish()?
+    defer wout.close()
+    assert std.bytes.find(wout.bytes(), 0, wout.bytes().len(), garbage_tag) == wout.bytes().len()
+}
+
+test "X02: text operators invalidate paint spans and BT/ET are validated" {
+    let fill_text = "q BT /F1 12 Tf 0 g (Hello) Tj ET 0 0 10 10 re f Q"
+    let doc = open(linked(fill_text))?
+    defer doc.close()
+    let d1 = doc.draft()?
+    let p1s = d1.pages()
+    let p1 = p1s.first()?
+    let red = Paint.fill_color(p1.paths()?.first()?, RGB { red: 255, green: 0, blue: 0 })?
+    p1.apply([move red])?
+    let r1 = d1.finish()?
+    defer r1.close()
+    let g1 = editable(r1)?
+    let out1 = decoded(g1, lookup(g1, g1.leaves[0], "Contents"), 256)?
+    assert std.bytes.find(out1, 0, out1.len(), "0 g (Hello) Tj ET q 1.0 0.0 0.0 rg 0 0 10 10 re f Q") < out1.len()
+
+    let stroke_text = "q BT /F1 12 Tf 0 G 1 w 1 Tr (Hi) Tj ET 0 0 10 10 re S Q"
+    let sdoc = open(linked(stroke_text))?
+    defer sdoc.close()
+    let d2 = sdoc.draft()?
+    let p2s = d2.pages()
+    let p2 = p2s.first()?
+    let p2_path = p2.paths()?.first()?
+    let lw = Paint.line_width(p2_path, 4.0)?
+    let sc = Paint.stroke_color(p2_path, RGB { red: 0, green: 255, blue: 0 })?
+    p2.apply([move lw, move sc])?
+    let r2 = d2.finish()?
+    defer r2.close()
+    let g2 = editable(r2)?
+    let out2 = decoded(g2, lookup(g2, g2.leaves[0], "Contents"), 256)?
+    assert std.bytes.find(out2, 0, out2.len(), "0 G 1 w 1 Tr (Hi) Tj ET") < out2.len()
+
+    for bad in [
+        "BT BT ET", "ET", "BT (x) Tj", "BT 0 0 1 1 re f ET", "(x) Tj", "{ 0 g }", "}",
+        "0 0 m BT (x) Tj ET 1 1 l S", "0 0 1 1 re W BT ET n", "BT 1 Tj ET", "BT (x) TJ ET",
+        "BT /X 0 (x) \" ET", "BT ' ET",
+    ] {
+        let bd = open(linked(bad))?
+        defer bd.close()
+        let bdraft = bd.draft()?
+        let bps = bdraft.pages()
+        let bpg = bps.first()?
+        assert (try bpg.paths()) is .Err(.Malformed { .. })
+    }
+}
+
+test "X03: large ExtGState and XObject dicts look up reliably" {
+    let gs_entries = ""
+    let gs_calls = ""
+    for i in 0..128 {
+        gs_entries.push(" /G$i << /ca 1 >>")
+        gs_calls.push(" /G127 gs")
+    }
+    let cmds = "q$gs_calls /Pic Do 0 0 1 1 re f Q"
+    let doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources <<$gs_entries /ExtGState <<$gs_entries >> /XObject <<$gs_entries /Pic 5 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length ${cmds.len()} >>\nstream\n$cmds\nendstream",
+        "<< /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\nx\nendstream",
+    ]))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert page.paths()?.len() == 1
+}
+
+test "X04: read-only attachments work on PDFs with off-tree signatures" {
+    let bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(note.txt) 4 0 R] >> >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Filespec /F (note.txt) /EF << /F 5 0 R >> >>",
+        "<< /Type /EmbeddedFile /Length 5 >>\nstream\nhello\nendstream",
+        "<< /Type /Sig >>",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let files = doc.attachments()?
+    let names = files.names()
+    assert names.len() == 1 && names[0] == "note.txt"
+    assert std.bytes.eq(files.get("note.txt")?, "hello")
+    assert (try doc.draft()) is .Err(.Unsupported { .. })
+}
+
+test "X05: FlateDecode arrays, /Fl, Predictor 1, and trailing EOL decode" {
+    let payload = "0 0 1 1 re f"
+    let compressed = std.compress.deflate.deflate_zlib_level(payload, 1)
+    let with_eol = std.bytes.Bytes.new()
+    with_eol.push_bytes(compressed)
+    with_eol.push_str("\r\n")
+    for filter in ["/Filter [/FlateDecode]", "/Filter /Fl", "/Filter [/FlateDecode] /DecodeParms [null]", "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>"] {
+        let doc = open(fixture_bytes([
+            str_bytes(CATALOG),
+            str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>"),
+            str_bytes("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+            stream_obj(filter, with_eol.view_of()),
+        ]))?
+        defer doc.close()
+        let draft = doc.draft()?
+        let pages = draft.pages()
+        let page = pages.first()?
+        assert page.paths()?.len() == 1
+    }
+    let att_doc = open(fixture_bytes([
+        str_bytes("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 4 0 R] >> >> >>"),
+        str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>"),
+        str_bytes("<< /Type /Page /Parent 2 0 R >>"),
+        str_bytes("<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>"),
+        stream_obj("/Type /EmbeddedFile /Filter [/FlateDecode] /DecodeParms [null]", with_eol.view_of()),
+    ]))?
+    defer att_doc.close()
+    assert std.bytes.eq(att_doc.attachments()?.get("a.txt")?, payload)
+    let empty_filter = open(fixture_bytes([
+        str_bytes(CATALOG),
+        str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>"),
+        str_bytes("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+        stream_obj("/Filter []", payload),
+    ]))?
+    defer empty_filter.close()
+    let ed = empty_filter.draft()?
+    let ep = ed.pages()
+    let epg = ep.first()?
+    assert epg.paths()?.len() == 1
+}
+
+test "X08: BMC and BDC marked-content extraction and validation" {
+    let doc = open(linked("/MyTag BMC 0 0 1 1 re f EMC /Tag << /MCID 0 >> BDC 0 0 2 2 re f EMC /Toji /Caption BDC /Inner << /MCID 1 >> BDC 0 0 3 3 re f EMC EMC"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let paths = page.paths()?
+    assert paths.len() == 3
+    assert paths.get(0)?.marker == "MyTag"
+    assert paths.get(1)?.marker == "Tag"
+    assert paths.get(2)?.marker == "Caption"
+
+    for bad in ["BMC", "/A /B BMC", "BDC", "/A BDC", "1 2 BDC"] {
+        let bd = open(linked(bad))?
+        defer bd.close()
+        let bdraft = bd.draft()?
+        let bps = bdraft.pages()
+        let bpg = bps.first()?
+        assert (try bpg.paths()) is .Err(.Malformed { .. })
+    }
+}
+
+test "X09: single-element and multi-stream /Contents edit cleanly" {
+    let doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] >>",
+        "<< /Length 5 >>\nstream\nq 0 G\nendstream",
+        "<< /Length 17 >>\nstream\n1 1 m 8 8 l S Q  \nendstream",
+    ]))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let path = page.paths()?.first()?
+    let red = Paint.stroke_color(path, RGB { red: 255, green: 0, blue: 0 })?
+    page.apply([move red])?
+    let out = draft.finish()?
+    defer out.close()
+    let g = editable(out)?
+    let content = decoded(g, lookup(g, g.leaves[0], "Contents"), 256)?
+    assert std.bytes.find(content, 0, content.len(), "1.0 0.0 0.0 RG") < content.len()
+}
+
+test "X10: UF-only attachments, alternate EF rejection, validation, and version bump" {
+    let uf_only = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(u.txt) 4 0 R] >> >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Filespec /UF (u.txt) /EF << /UF 5 0 R >> >>",
+        "<< /Type /EmbeddedFile /Params << /Size 3 /CheckSum (abc) /ModDate (D:1) /Custom (keep) >> /Length 3 >>\nstream\nold\nendstream",
+    ]))?
+    defer uf_only.close()
+    assert std.bytes.eq(uf_only.attachments()?.get("u.txt")?, "old")
+    let ud = uf_only.draft()?
+    let uf_edit = ud.attachments()
+    uf_edit.replace("u.txt", text_bytes("new!"))?
+    let uout = ud.finish()?
+    defer uout.close()
+    assert std.bytes.eq(uout.attachments()?.get("u.txt")?, "new!")
+    let ug = editable(uout)?
+    let u_spec = items(ug, lookup(ug, lookup(ug, lookup(ug, ug.root, "Names"), "EmbeddedFiles"), "Names"))?[1]
+    let u_stream = lookup(ug, lookup(ug, u_spec, "EF"), "UF")
+    let u_params = lookup(ug, u_stream, "Params")
+    assert lookup(ug, u_params, "Size") == 0
+    assert lookup(ug, u_params, "CheckSum") == 0
+    assert lookup(ug, u_params, "ModDate") == 0
+    assert lookup(ug, u_params, "Custom") != 0
+
+    let alt = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a) 4 0 R] >> >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Filespec /F (a) /EF << /F 5 0 R /Unix 5 0 R >> >>",
+        "<< /Type /EmbeddedFile /Length 1 >>\nstream\nx\nendstream",
+    ]))?
+    defer alt.close()
+    assert (try alt.attachments()?.get("a")) is .Err(.Unsupported { .. })
+
+    let v14 = open(fixture_bytes([
+        str_bytes(CATALOG),
+        str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>"),
+        str_bytes("<< /Type /Page /Parent 2 0 R >>"),
+    ], "1.4"))?
+    defer v14.close()
+    let vd = v14.draft()?
+    let vfiles = vd.attachments()
+    assert (try vfiles.add("x", "text/\0plain", text_bytes("a"))) is .Err(.Invalid { .. })
+    assert (try vfiles.add("", "text/plain", text_bytes("a"))) is .Err(.Invalid { .. })
+    assert (try vfiles.add("x", "", text_bytes("a"))) is .Err(.Invalid { .. })
+    assert (try vfiles.add("ü", "text/plain", text_bytes("a"))) is .Err(.Unsupported { .. })
+    vfiles.add("ok.txt", "text/plain", text_bytes("ok"))?
+    let vout = vd.finish()?
+    defer vout.close()
+    assert std.bytes.eq(vout.bytes()[0..8], "%PDF-1.7")
+    let rm = vout.draft()?
+    let rm_files = rm.attachments()
+    rm_files.remove("ok.txt")?
+    let rm_out = rm.finish()?
+    defer rm_out.close()
+    assert rm_out.attachments()?.names().len() == 0
+}
+
+test "X11: empty /Annots allows rotation and stale /Pages resources are omitted" {
+    let empty_annots = open(one_page("/Annots []"))?
+    defer empty_annots.close()
+    let ed = empty_annots.draft()?
+    let eps = ed.pages()
+    let epg = eps.first()?
+    epg.rotate(90)?
+    let eout = ed.finish()?
+    defer eout.close()
+    assert eout.pages().first()?.rotation() == 90
+
+    let old_form = "0 G 1 1 m 8 8 l S"
+    let inherited_doc = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << /XObject << /OldForm 5 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        "<< /Length 11 >>\nstream\n/OldForm Do\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >> /Length ${old_form.len()} >>\nstream\n$old_form\nendstream",
+    ]))?
+    defer inherited_doc.close()
+    let id = inherited_doc.draft()?
+    let ip = id.pages()
+    let ipg = ip.first()?
+    let stroke = Paint.stroke_color(ipg.paths()?.first()?, RGB { red: 255, green: 0, blue: 0 })?
+    ipg.apply([move stroke])?
+    let iout = id.finish()?
+    defer iout.close()
+    let ig = editable(iout)?
+    let tree = lookup(ig, ig.root, "Pages")
+    assert lookup(ig, tree, "Resources") == 0
+    assert std.bytes.find(iout.bytes(), 0, iout.bytes().len(), old_form) == iout.bytes().len()
+}
+
+test "X12: line_width formats small decimals, normalizes -0.0, and merges wrapped edits" {
+    let doc = open(linked("0 0 10 10 re B"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let path = page.paths()?.first()?
+    assert (try Paint.line_width(path, -1.0)) is .Err(.Invalid { .. })
+    assert (try Paint.line_width(path, std.f64.NAN)) is .Err(.Invalid { .. })
+    assert (try Paint.line_width(path, std.f64.INFINITY)) is .Err(.Invalid { .. })
+    assert (try Paint.line_width(path, 1e-300)) is .Err(.Unsupported { .. })
+    let small = Paint.line_width(path, 0.00001)?
+    let sc = Paint.stroke_color(path, RGB { red: 255, green: 0, blue: 0 })?
+    let fc = Paint.fill_color(path, RGB { red: 0, green: 0, blue: 255 })?
+    page.apply([move small, move sc, move fc])?
+    let out = draft.finish()?
+    defer out.close()
+    let g = editable(out)?
+    let data = decoded(g, lookup(g, g.leaves[0], "Contents"), 256)?
+    assert std.bytes.eq(data, "q 0.00001 w 1.0 0.0 0.0 RG 0.0 0.0 1.0 rg 0 0 10 10 re B Q")
+
+    let zdoc = open(linked("0 0 10 10 re S"))?
+    defer zdoc.close()
+    let zd = zdoc.draft()?
+    let zp = zd.pages()
+    let zpg = zp.first()?
+    let zw = Paint.line_width(zpg.paths()?.first()?, -0.0)?
+    zpg.apply([move zw])?
+    let zout = zd.finish()?
+    defer zout.close()
+    let zg = editable(zout)?
+    let zdata = decoded(zg, lookup(zg, zg.leaves[0], "Contents"), 256)?
+    assert std.bytes.eq(zdata, "q 0.0 w 0 0 10 10 re S Q")
+}
+
+test "X15 and X16: edit errors include page index and non-dict link action fails" {
+    let doc = open(linked("1 1 m 8 8 l"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let plast = pages.last()?
+    assert (try plast.paths()) is .Err(.Malformed { page: .Some(1), .. })
+
+    let bad_action = open(fixture([
+        CATALOG,
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 20 20] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [0 0 5 5] /A (bad) >>",
+    ]))?
+    defer bad_action.close()
+    let bad_draft = bad_action.select([0, 0])?
+    assert finish_err(move bad_draft)? is .Malformed { page: .Some(0), .. }
+}
+
+test "editing a nested Form preserves the outer Form compressed stream bytes" {
+    let inner_cmds = "0 G 1 w 10 10 m 80 80 l S"
+    let inner_z = std.compress.deflate.deflate_zlib_level(inner_cmds, 1)
+    let outer_cmds = ""
+    for j in 0..80 {
+        let x = 5 + ((j * 17) % 400)
+        let y = 5 + ((j * 29) % 400)
+        outer_cmds.push("q 0 G 1 w $x $y m ${x + 15} ${y + 10} l ${x + 18} ${y + 12} ${x + 25} ${y + 18} ${x + 30} ${y + 22} c S Q\n")
+    }
+    outer_cmds.push("/Inner Do\n")
+    // Level 9 produces different bytes than Vein's level 1 writer.
+    let outer_z = std.compress.deflate.deflate_zlib_level(outer_cmds, 9)
+    let input = fixture_bytes([
+        str_bytes(CATALOG),
+        str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 500 500] /Resources << /XObject << /Outer 5 0 R >> >> >>"),
+        str_bytes("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+        stream_obj("", "/Outer Do"),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 500 500] /Resources << /XObject << /Inner 6 0 R >> >> /Filter /FlateDecode", outer_z),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 500 500] /Resources << >> /Filter /FlateDecode", inner_z),
+    ])
+    let doc = open(move input)?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let paths = page.paths()?
+    let last = paths.last()?
+    let red = Paint.stroke_color(last, RGB { red: 255, green: 0, blue: 0 })?
+    page.apply([move red])?
+    let out = draft.finish()?
+    defer out.close()
+
+    let g = editable(out)?
+    let page_xobjs = lookup(g, lookup(g, g.leaves[0], "Resources"), "XObject")
+    let outer_id = lookup(g, page_xobjs, "Outer")
+    let .Stream { data: outer_data, .. } = g.nodes[outer_id] else { assert false; return }
+    assert std.bytes.eq(stream_bytes(g, outer_data), outer_z)
+
+    let outer_xobjs = lookup(g, lookup(g, outer_id, "Resources"), "XObject")
+    let inner_id = lookup(g, outer_xobjs, "Inner")
+    let inner_decoded = decoded(g, inner_id, 1024)?
+    assert std.bytes.find(inner_decoded, 0, inner_decoded.len(), "1.0 0.0 0.0 RG") < inner_decoded.len()
+}
+
+test "the reader caches nulls only inside the xref and the scan releases its probes" {
+    let data = fixture([CATALOG, EMPTY_TREE, "null"])
+    let doc = pdf.parse_doc(data)?
+    let inside = pdf.get_obj(data, mut doc, 3)?
+    assert pdf.arena_get(doc.arena, inside) is .Null
+    assert pdf.get_obj(data, mut doc, 3)? == inside
+    let outside = pdf.get_obj(data, mut doc, 4)?
+    assert pdf.get_obj(data, mut doc, 4)? != outside
+    let ids = object_ids(data, mut doc)?
+    assert ids.len() == 2
+    let mark = pdf.arena_mark(doc.arena)
+    assert object_ids(data, mut doc)?.len() == 2
+    assert pdf.arena_mark(doc.arena) == mark
+}
+
+// An explicit null, a free slot and an omitted slot precede a later revision.
+test "draft scans across holes and honors the latest xref generation" {
+    let source = fixture([CATALOG, EMPTY_TREE, "null"])
+    let prev = std.bytes.find(source, 0, source.len(), "xref\n")
+    let sig = source.len()
+    source.push_str("6 1 obj\n<< /Type /Sig >>\nendobj\n")
+    let xref = source.len()
+    source.push_str("xref\n4 1\n0000000000 00001 f \n6 1\n")
+    let offset = ""
+    offset.push_u64_pad_start(sig, 10, std.text.Char(48))
+    source.push_str(offset)
+    source.push_str(" 00001 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev $prev >>\nstartxref\n$xref\n%%EOF\n")
+    let signed = open(source.clone())?
+    defer signed.close()
+    assert (try signed.draft()) is .Err(.Unsupported { .. })
+
+    let update = source.len()
+    source.push_str("xref\n6 1\n0000000000 00002 f \n")
+    source.push_str("trailer\n<< /Size 7 /Root 1 0 R /Prev $xref >>\nstartxref\n$update\n%%EOF\n")
+    let current = open(move source)?
+    defer current.close()
+    let _ = current.draft()?
+}
+
+test "editing retains only the trailer Info generation selected by the reader" {
+    for gen in [0u64, 1] {
+        // File-relative offsets are correct. Relative to the header, startxref lands inside Note.
+        let note = "/Info 4 $gen R /Note (see "
+        let header = "xref\n0 5\n"
+        let trailer = "trailer\n<< /Size 5 /Root 1 0 R "
+        let prefix = std.text.repeat("p", header.len() + 5 * 20 + trailer.len() + note.len())
+        let embedded = "xref\n1 1\n0000000009 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>"
+        let doc = open(fixture([
+            CATALOG,
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] /Resources << >> >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Title (Keep) >>",
+        ], "$note$embedded)", prefix))?
+        defer doc.close()
+        let draft = doc.draft()?
+        let warm = cache_mark(doc)
+        let _ = doc.draft()?
+        assert cache_mark(doc) == warm
+        let pages = draft.pages()
+        let page = pages.first()?
+        page.rotate(90)?
+        let result = draft.finish()?
+        defer result.close()
+        let graph = editable(result)?
+        if gen == 0 {
+            let .Text(title) = graph.nodes[lookup(graph, graph.info, "Title")] else { fail invalid("missing title") }
+            assert std.bytes.eq(title, "Keep")
+        } else {
+            assert graph.info == 0
+        }
+    }
+}
+
+priv fn file_tree(kids: str = "/Kids [5 0 R 6 0 R]", second: str = "z") -> std.bytes.Bytes {
+    fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 40 40] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< $kids >>",
+        "<< /Names [(a) 7 0 R] /Limits [(a) (a)] >>",
+        "<< /Names [($second) 8 0 R] /Limits [($second) ($second)] >>",
+        "<< /Type /Filespec /F (a) /UF (a) /EF << /F 9 0 R /UF 9 0 R >> >>",
+        "<< /Type /Filespec /F (z.txt) /EF << /F 10 0 R >> >>",
+        "<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length 3 >>\nstream\nold\nendstream",
+        "<< /Type /EmbeddedFile /Length 4 >>\nstream\nkeep\nendstream",
+    ])
+}
+
+test "nested attachments preserve sibling files and enforce the caller's byte limit" {
+    let source = open(file_tree())?
+    defer source.close()
+    let files = source.attachments()?
+    assert files.names().len() == 2
+    assert files.file_names("z")?.file == .Some("z.txt")
+    assert files.file_names("a")?.unicode == .Some("a")
+    assert files.info("a")?.media_type == .Some("text/plain")
+    assert files.info("a")?.paired && !files.info("z")?.paired
+    assert std.bytes.eq(files.get("a", 3)?, "old")
+    assert (try files.get("a", 2)) is .Err(.Limit { .. })
+    let draft = source.draft()?
+    let edit = draft.attachments()
+    edit.replace("a", std.bytes.Bytes.from_vec(Vec.filled(512, 97u8)))?
+    let out = draft.finish()?
+    defer out.close()
+    let changed = out.attachments()?
+    assert (try changed.get("a", 511)) is .Err(.Limit { .. })
+    assert changed.get("a", 512)?.len() == 512
+    assert std.bytes.eq(changed.get("z")?, "keep")
+    let next = out.draft()?
+    let changes = next.attachments()
+    changes.remove("a")?
+    changes.add("b", "text/plain", text_bytes("new"))?
+    let saved = next.finish()?
+    defer saved.close()
+    let after = saved.attachments()?
+    assert after.names().len() == 2 && after.names()[0] == "b"
+    assert std.bytes.eq(after.get("z")?, "keep")
+}
+
+test "attachment trees reject cycles, repeated nodes, ambiguous shapes and duplicate keys" {
+    for bytes in [
+        file_tree("/Kids [4 0 R]"), file_tree("/Kids [5 0 R 5 0 R]"), file_tree("/Kids [] /Names []"),
+        file_tree("/Kids [5 0 R 6 0 R]", "a"), file_tree("/Kids [6 0 R 5 0 R]"),
+    ] {
+        let doc = open(bytes.clone())?
+        defer doc.close()
+        assert (try doc.attachments()) is .Err(.Malformed { .. })
+        let draft = doc.draft()?
+        let files = draft.attachments()
+        assert (try files.remove("a")) is .Err(.Malformed { .. })
+    }
+}
+
+priv fn marked_form(body: str) -> std.bytes.Bytes {
+    let calls = "/Span BMC /Figure /Row BDC q 2 0 0 2 3 4 cm /Glyph Do Q /Glyph Do EMC EMC"
+    let resources = "<< /Properties << /Ink << >> >> /ExtGState << /A << /Type /ExtGState /CA .5 /ca 0 >> >> >>"
+    fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 100 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Glyph 5 0 R >> /Properties << /Row << >> >> >> /Contents 4 0 R >>",
+        "<< /Length ${calls.len()} >>\nstream\n$calls\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 4 5] /Resources $resources /Length ${body.len()} >>\nstream\n$body\nendstream",
+    ])
+}
+
+test "marked content retains nested ranges and transforms per invocation" {
+    let doc = open(marked_form("/Figure /Ink BDC q .1 w 0 G .1 .2 .3 rg /A gs 0 0 m 5 6 l s Q EMC"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let content = page.content()?
+    assert content.marks.len() == 4 && content.frames.len() == 3
+    let row = content.marks[1]
+    assert row.empty_properties && row.balanced && row.next == 4 && row.first_frame == 1 && row.end_frame == 3
+    let first = content.marks[2]
+    assert first.graphics.matrix == Matrix { a: 2.0, d: 2.0, e: 11.0, f: 14.0 }
+    assert content.marks[3].graphics.matrix == Matrix { e: 4.0, f: 5.0 }
+    let path = page.isolated(first)?
+    assert !path.closed && path.closed_implicit
+    assert path.style == PathStyle {
+        width: 0.1, stroke: .Gray(0.0), fill: .RGB(0.1, 0.2, 0.3), stroke_alpha: 0.5, fill_alpha: 0.0,
+    }
+    assert (try page.isolated(row)) is .Err(_)
+}
+
+test "an isolated path has no extra command or previous open subpath" {
+    for extra in ["", "2 w"] {
+        let doc = open(marked_form("/Figure /Ink BDC q .1 w 0 G 0 g /A gs $extra 0 0 m 5 6 l 7 8 m 1 1 l s Q EMC"))?
+        defer doc.close()
+        let draft = doc.draft()?
+        let pages = draft.pages()
+        let page = pages.first()?
+        let content = page.content()?
+        let mark = content.marks[2]
+        if extra == "" {
+            assert !page.isolated(mark)?.closed_implicit
+        } else {
+            assert (try page.isolated(mark)) is .Err(_)
+        }
+    }
+}
+
+test "geometry compares exact PDF decimals independently of comments and empty moves" {
+    let source = open(linked("00 +0 m 01. .10 2 -0 re 3 4 m S 1 .1 2 0 re W f 1 .100000000000000001 2 0 re f"))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert page.content()?.paths.len() == 3
+    let (_, a) = page.geometry(0)?
+    let (_, b) = page.geometry(1)?
+    let (_, c) = page.geometry(2)?
+    assert a == "1 0.1 2 0 re "
+    assert a == b && a != c
+}
+
+test "inline sample data can contain EI and does not become an operator" {
+    let source = open(linked("q BI /W 4 /H 1 /BPC 8 /CS /G ID  EI  EI Q 1 1 1 1 re f"))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert page.paths()?.len() == 1
+    let bad = open(linked("q BI /W 64 /H 1 /BPC 8 /CS /G ID 0 EI Q"))?
+    defer bad.close()
+    let other = bad.draft()?
+    let leaves = other.pages()
+    let malformed = leaves.first()?
+    assert (try malformed.content()) is .Err(.Malformed { .. })
+}
+
+test "full paint edits isolate shared resources and retain exact path operands" {
+    let source = open(marked_form("/Figure /Ink BDC q .1 w 0 G 0 g /A gs 0 0 m 5.00000000000000001 6 l s Q EMC"))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let before = page.content()?
+    let path = page.isolated(before.marks[3])?
+    let args = PaintOperands {
+        width: "+.20000", stroke: ["1", "0", "0"], fill: [".5"], stroke_alpha: "0", fill_alpha: ".75",
+    }
+    let edit = path.paint(args, "b*")?
+    args.width = "1 w Q q 0"
+    assert (try path.paint(args, "b*")) is .Err(_)
+    page.apply([move edit])?
+    let out = draft.finish()?
+    defer out.close()
+    let next = out.draft()?
+    let leaves = next.pages()
+    let leaf = leaves.first()?
+    let after = leaf.content()?
+    assert after.frames[1].resource != after.frames[2].resource
+    let original = leaf.isolated(after.marks[2])?
+    let changed = leaf.isolated(after.marks[3])?
+    assert original.style == path.style && original.operator == "s"
+    assert changed.operator == "b*" && changed.style == PathStyle {
+        width: 0.2, stroke: .RGB(1.0, 0.0, 0.0), fill: .Gray(0.5), stroke_alpha: 0.0, fill_alpha: 0.75,
+    }
+    let (_, drawing) = leaf.geometry(1)?
+    assert drawing == "0 0 m 5.00000000000000001 6 l "
+}
+
+test "identical edits to repeated calls keep one Form and the original name" {
+    let source = open(marked_form("/Figure /Ink BDC q .1 w 0 G 0 g /A gs 1 1 2 2 re S Q EMC"))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let content = page.content()?
+    let values = PaintOperands { width: ".2", stroke: [".5"], fill: ["0"], stroke_alpha: "1", fill_alpha: "0" }
+    let edits: Vec<Paint> = []
+    for i in 2..4 { edits.push(page.isolated(content.marks[i])?.paint(values, "S")?) }
+    page.apply(edits)?
+    let after = page.content()?
+    assert after.frames[1].resource == "Glyph" && after.frames[2].resource == "Glyph"
+    assert page.isolated(after.marks[2])?.style.width == 0.2
+    assert page.isolated(after.marks[3])?.style.stroke_alpha == 1.0
+}
+
+test "attachment pruning retains other references and rejects work over budget" {
+    let source = open(one_page(""))?
+    defer source.close()
+    let draft = source.draft()?
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let edits = draft.attachments()
+    for name in ["kept", "unused"] {
+        edits.add(name, "image/png", std.bytes.Bytes.from_vec([1u8]))?
+        let _ = names.insert(name.clone())
+    }
+    let pairs = directory(draft.work[0].graph)?
+    let root = draft.work[0].graph.root
+    let list = add(mut draft.work[0].graph, .List([pairs[1]]))
+    put(mut draft.work[0].graph, root, "AF", list)?
+    let files = draft.attachments()
+    assert (try files.prune(names, 1)) is .Err(.Limit { .. })
+    files.prune(names, 1024)?
+    let result = draft.finish()?
+    defer result.close()
+    assert result.attachments()?.names() == ["kept"]
+}
+
+test "label lookup keeps empty prefixes and distinguishes a missing first rule" {
+    let source = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [1 << /S /D /St 10 >>] >> >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]))?
+    defer source.close()
+    let draft = source.draft()?
+    let labels = draft.labels(16, 8)?
+    assert labels[0] is .None && labels[1] == .Some("10")
+    assert (try draft.labels(1, 8)) is .Err(.Limit { .. })
+    assert label_number("r", 49, 8)? == "xlix"
+    assert label_number("A", 27, 8)? == "AA"
+}

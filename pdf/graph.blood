@@ -1,0 +1,367 @@
+namespace x.pdf
+
+// Node zero is PDF null. Every reference to the same indirect object has one index.
+// The writer assigns output numbers only to nodes reachable after editing.
+priv struct Field {
+    priv key: str,
+    priv value: u64,
+}
+
+priv enum StreamData {
+    Owned(Vec<u8>),
+    Source { start: u64, len: u64 },
+}
+
+priv enum Value {
+    Null,
+    Alias(u64),
+    Scalar(str),
+    Name(str),
+    Text(Vec<u8>),
+    List(Vec<u64>),
+    Dict(Vec<Field>),
+    Stream { dict: u64, data: StreamData },
+}
+
+priv struct Graph {
+    priv nodes: Vec<Value>,
+    priv indirect: Vec<u8>,
+    priv backing: std.bytes.Bytes,
+    priv root: u64,
+    priv info: u64,
+    priv major: u8,
+    priv minor: u8,
+    priv leaves: Vec<u64>,
+}
+
+priv fn stream_bytes(g: Graph, data: StreamData) -> [u8] from { g, data } {
+    match data {
+        .Owned(bytes) => bytes.view_of(),
+        .Source { start, len } => g.backing.view_range(start, start + len),
+    }
+}
+
+priv fn stream_len(data: StreamData) -> u64 {
+    match data {
+        .Owned(bytes) => bytes.len(),
+        .Source { len, .. } => len,
+    }
+}
+
+priv fn invalid(reason: str) -> Error { .Malformed { page: .None, reason: reason.clone() } }
+priv fn unsupported(feature: str) -> Error { .Unsupported { page: .None, feature: feature.clone() } }
+priv fn limit(reason: str) -> Error { .Limit { page: .None, reason: reason.clone() } }
+
+priv fn add(mut g: Graph, move value: Value) -> u64 {
+    let n = g.nodes.len()
+    g.nodes.push(move value)
+    g.indirect.push(0u8)
+    n
+}
+
+priv fn indirect(mut g: Graph, move value: Value) -> u64 {
+    let n = g.nodes.len()
+    g.nodes.push(move value)
+    g.indirect.push(1u8)
+    n
+}
+
+priv fn dictionary(g: Graph, id: u64) -> u64 {
+    if g.nodes[id] is .Stream { dict, .. } { dict } else { id }
+}
+
+priv fn lookup(g: Graph, id: u64, key: str) -> u64 {
+    if g.nodes[dictionary(g, id)] is .Dict(entries) {
+        for e in entries {
+            if e.key == key { return e.value }
+        }
+    }
+    0
+}
+
+priv fn named(g: Graph, id: u64, name: str) -> bool {
+    if g.nodes[id] is .Name(value) { value == name } else { false }
+}
+
+priv fn put(mut g: Graph, id: u64, key: str, value: u64) fails { Error } {
+    let d = dictionary(g, id)
+    if !(g.nodes[d] is .Dict(_)) { fail invalid("expected a dictionary") }
+    let node = std.mem.replace(mut g.nodes[d], .Null)
+    let .Dict(entries) = move node else { fail invalid("expected a dictionary") }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            if value == 0 { let _ = entries.try_remove(i) } else { entries[i].value = value }
+            g.nodes[d] = .Dict(move entries)
+            return
+        }
+    }
+    if value != 0 { entries.push(Field { key: key.clone(), value }) }
+    g.nodes[d] = .Dict(move entries)
+}
+
+priv fn expect_dict(g: Graph, id: u64, reason: str) fails { Error } {
+    if id == 0 || !(g.nodes[dictionary(g, id)] is .Dict(_)) { fail invalid(reason) }
+}
+
+priv fn copy_dict(mut g: Graph, id: u64) -> u64 fails { Error } {
+    if id == 0 { fail invalid("expected a dictionary") }
+    let .Dict(entries) = g.nodes[dictionary(g, id)] else { fail invalid("expected a dictionary") }
+    let fields = entries.clone()
+    add(mut g, .Dict(move fields))
+}
+
+priv fn copy_dict_or_empty(mut g: Graph, id: u64) -> u64 fails { Error } {
+    if id == 0 { return add(mut g, .Dict([])) }
+    copy_dict(mut g, id)?
+}
+
+priv fn items(g: Graph, id: u64) -> [u64] from { g } fails { Error } {
+    let .List(values) = g.nodes[id] else { fail invalid("expected an array") }
+    values.view_of()
+}
+
+@cold
+priv fn pdf_name_escaped(bytes: [u8], first: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len() + 6)
+    let start = 0u64
+    for i in first..bytes.len() {
+        let b = bytes[i]
+        if b < 33 || b > 126 || b == '#' || b == '%' || b == '(' || b == ')' || b == '/' ||
+            b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' {
+            buf.push_bytes(bytes[start..i])
+            buf.push_byte('#')
+            buf.push_hex(b.to_u64(), 2, .Upper)
+            start = i + 1
+        }
+    }
+    buf.push_bytes(bytes[start..bytes.len()])
+    buf.to_str_ascii() ?? ""
+}
+
+priv fn pdf_name(bytes: [u8]) -> str {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 33 || b > 126 || b == '#' || b == '%' || b == '(' || b == ')' || b == '/' ||
+            b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' {
+            return pdf_name_escaped(bytes, i)
+        }
+    }
+    std.bytes.to_str_ascii(bytes) ?? ""
+}
+
+priv fn span_bytes(data: [u8], doc: pdf.Doc, s: pdf.ByteSpan) -> [u8] from { data, doc } {
+    let bytes = match s.src {
+        .Main => data,
+        .Pool => doc.arena.pool(),
+        .ObjStm => doc.objstm_pool.view_of(),
+    }
+    bytes[s.start..s.start + s.len]
+}
+
+priv struct Import {
+    priv graph: Graph,
+    priv ids: Map<pdf.ObjId, u64>,
+    priv remaining: u64,
+}
+
+priv fn import_node(
+    data: [u8], mut doc: pdf.Doc, mut state: Import, original: pdf.ObjId, depth: u64,
+) -> u64 fails { Error } {
+    if depth > pdf.MAX_DEPTH { fail limit("PDF graph depth") }
+    let is_ref = pdf.arena_get(doc.arena, original) is .Ref { .. }
+    let id = pdf.resolve_obj(data, mut doc, original) catch { e => fail failure(e, .None) }
+    if state.ids.get_cloned(id) is .Some(known) {
+        if is_ref { state.graph.indirect[known] = 1 }
+        return known
+    }
+    let object = pdf.arena_get(doc.arena, id)
+    if object is .Null { return 0 }
+    if state.ids.len() >= pdf.MAX_XREF_SIZE { fail limit("PDF graph nodes") }
+    let n = add(mut state.graph, .Null)
+    state.ids.insert(id, n)
+    if is_ref { state.graph.indirect[n] = 1 }
+    let value: Value = match object {
+        .Bool(flag) => .Scalar(if flag { "true" } else { "false" }),
+        .Int(v) => .Scalar("$v"),
+        .Real(s) => .Scalar(std.bytes.to_str(span_bytes(data, doc, s)) catch { _ => fail invalid("number") }),
+        .Name(s) => .Name(pdf_name(span_bytes(data, doc, s))),
+        .Str(s) => .Text(span_bytes(data, doc, s).to_vec()),
+        .Array { start, len } => {
+            let values: Vec<u64> = Vec.with_capacity(len.to_u64())
+            for i in 0..len.to_u64() {
+                let item = doc.arena.items()[start.to_u64() + i]
+                values.push(import_node(data, mut doc, mut state, item, depth + 1)?)
+            }
+            .List(move values)
+        },
+        .Dict { start, len } => {
+            let base = start.to_u64()
+            let count = len.to_u64()
+            let entries = doc.arena.entries()
+            if count <= 12 {
+                for i in 1..count {
+                    let ki = span_bytes(data, doc, entries[base + i].key)
+                    for j in 0..i {
+                        if std.bytes.eq(ki, span_bytes(data, doc, entries[base + j].key)) {
+                            fail invalid("duplicate dictionary key")
+                        }
+                    }
+                }
+            } else {
+                let order: Vec<u64> = Vec.with_capacity(count)
+                for i in 0..count { order.push(i) }
+                order.sort_unstable_by { a, b =>
+                    std.bytes.cmp(
+                        span_bytes(data, doc, entries[base + a].key),
+                        span_bytes(data, doc, entries[base + b].key),
+                    )
+                }
+                for i in 1..count {
+                    if std.bytes.eq(
+                        span_bytes(data, doc, entries[base + order[i]].key),
+                        span_bytes(data, doc, entries[base + order[i - 1]].key),
+                    ) {
+                        fail invalid("duplicate dictionary key")
+                    }
+                }
+            }
+            let fields: Vec<Field> = Vec.with_capacity(count)
+            let is_sig = false
+            for i in 0..count {
+                let e = doc.arena.entries()[base + i]
+                let key = pdf_name(span_bytes(data, doc, e.key))
+                let child = import_node(data, mut doc, mut state, e.val, depth + 1)?
+                if (key == "Type" && (named(state.graph, child, "Sig") || named(state.graph, child, "DocTimeStamp"))) ||
+                    (key == "FT" && named(state.graph, child, "Sig")) ||
+                    (key == "ByteRange" && child != 0) {
+                    is_sig = true
+                }
+                fields.push(Field { key: move key, value: child })
+            }
+            if is_sig { fail unsupported("signature object") }
+            .Dict(move fields)
+        },
+        .Stream { dict, data_src: .Main, data_start, data_len } => {
+            if data_len > state.remaining { fail limit("stream bytes") }
+            state.remaining -= data_len
+            let d = import_node(data, mut doc, mut state, dict, depth + 1)?
+            .Stream { dict: d, data: .Source { start: data_start, len: data_len } }
+        },
+        _ => fail invalid("invalid object"),
+    }
+    state.graph.nodes[n] = move value
+    n
+}
+
+priv fn scan_off_tree_signatures(
+    data: [u8],
+    mut doc: pdf.Doc,
+    imported: Map<pdf.ObjId, u64>,
+    original: pdf.ObjId,
+    mut seen: Set<pdf.ObjId>,
+    depth: u64,
+) fails { Error } {
+    if depth > pdf.MAX_DEPTH { fail limit("PDF graph depth") }
+    let id = pdf.resolve_obj(data, mut doc, original) catch { e => fail failure(e, .None) }
+    if imported.contains(id) || !seen.insert(id) { return }
+    if seen.len() > pdf.MAX_XREF_SIZE { fail limit("PDF graph nodes") }
+    match pdf.arena_get(doc.arena, id) {
+        .Array { start, len } => {
+            for i in 0..len.to_u64() {
+                let item = doc.arena.items()[start.to_u64() + i]
+                scan_off_tree_signatures(data, mut doc, imported, item, mut seen, depth + 1)?
+            }
+        },
+        .Dict { start, len } => {
+            for i in 0..len.to_u64() {
+                let e = doc.arena.entries()[start.to_u64() + i]
+                let is_type = pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, "Type")
+                let is_ft = pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, "FT")
+                let is_br = pdf.span_eq(data, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, "ByteRange")
+                if is_type || is_ft || is_br {
+                    let val = pdf.resolve_obj(data, mut doc, e.val) catch { err => fail failure(err, .None) }
+                    let objstm = doc.objstm_pool.view_of()
+                    if is_type && (pdf.obj_is_name(data, doc.arena, objstm, val, "Sig") ||
+                        pdf.obj_is_name(data, doc.arena, objstm, val, "DocTimeStamp")) {
+                        fail unsupported("signature object")
+                    }
+                    if is_ft && pdf.obj_is_name(data, doc.arena, objstm, val, "Sig") {
+                        fail unsupported("signature object")
+                    }
+                    if is_br && !(pdf.arena_get(doc.arena, val) is .Null) {
+                        fail unsupported("signature object")
+                    }
+                }
+                scan_off_tree_signatures(data, mut doc, imported, e.val, mut seen, depth + 1)?
+            }
+        },
+        .Stream { dict, .. } => {
+            scan_off_tree_signatures(data, mut doc, imported, dict, mut seen, depth + 1)?
+        },
+        _ => {},
+    }
+}
+
+priv fn empty_graph_with_cap(major: u8, minor: u8, cap: u64) -> Graph {
+    let nodes: Vec<Value> = Vec.with_capacity(cap)
+    nodes.push(.Null)
+    let indirect: Vec<u8> = Vec.with_capacity(cap)
+    indirect.push(0u8)
+    Graph {
+        nodes: move nodes, indirect: move indirect, backing: std.bytes.Bytes.new(),
+        root: 0, info: 0, leaves: [],
+        major, minor,
+    }
+}
+
+priv fn empty_graph(major: u8, minor: u8) -> Graph {
+    empty_graph_with_cap(major, minor, 16)
+}
+
+priv fn import_graph(data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo], version: Version) -> Graph fails { Error } {
+    let objects = object_ids(data, mut doc) catch { e => fail failure(e, .None) }
+    let est = std.num.min<u64>(std.num.max<u64>(objects.len() * 24, 128), pdf.MAX_XREF_SIZE)
+    let graph = empty_graph_with_cap(version.major, version.minor, est)
+    graph.leaves = Vec.with_capacity(index.len())
+    let state = Import { graph: move graph, ids: Map.with_capacity(est), remaining: pdf.MAX_FILE_SIZE }
+    let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    let r = import_node(data, mut doc, mut state, root, 0)?
+    state.graph.root = r
+    state.graph.indirect[r] = 1
+    let info = info_object(data, mut doc) catch { e => fail failure(e, .None) }
+    if info is .Some(id) {
+        let m = import_node(data, mut doc, mut state, id, 0)?
+        if m != 0 { state.graph.indirect[m] = 1 }
+        state.graph.info = m
+    }
+    for p in index {
+        let id = pdf.get_obj(data, mut doc, p.obj_num) catch { e => fail failure(e, .None) }
+        let .Some(leaf) = state.ids.get_cloned(id) else { fail invalid("unreachable page") }
+        state.graph.leaves.push(leaf)
+    }
+    // Signatures may also occur in objects outside the current catalog.
+    let sig_seen: Set<pdf.ObjId> = Set.new()
+    for id in objects {
+        if !state.ids.contains(id) {
+            scan_off_tree_signatures(data, mut doc, state.ids, id, mut sig_seen, 0)?
+        }
+    }
+    let backing = std.bytes.Bytes.with_capacity(data.len())
+    backing.push_bytes(data)
+    state.graph.backing = move backing
+    move state.graph
+}
+
+priv fn editable(source: Document) -> Graph fails { Error } {
+    let data = source.bytes()
+    let index = source.index.view_of()
+    let version = source.version()
+    let result = source.cache.with(|mut doc: pdf.Doc| -> Result<Graph, Error> {
+        try import_graph(data, mut doc, index, version)
+    })
+    match move result {
+        .Ok(g) => move g,
+        .Err(e) => fail move e,
+    }
+}

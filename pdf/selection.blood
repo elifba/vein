@@ -1,0 +1,233 @@
+namespace x.pdf
+
+priv fn inherited(g: Graph, page: u64, key: str) -> u64 fails { Error } {
+    let current = page
+    for _ in 0..pdf.MAX_DEPTH {
+        let v = lookup(g, current, key)
+        if v != 0 { return v }
+        current = lookup(g, current, "Parent")
+        if current == 0 { return 0 }
+    }
+    fail limit("page inheritance")
+}
+
+priv fn detached(mut g: Graph, src: u64) -> u64 fails { Error } {
+    let page = copy_dict(mut g, src)?
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        let value = inherited(g, src, key)?
+        if value != 0 { put(mut g, page, key, value)? }
+    }
+    g.indirect[page] = 1
+    page
+}
+
+priv fn lost_target(g: Graph, id: u64, retained: Set<u64>) -> bool fails { Error } {
+    if id == 0 { return false }
+    if g.nodes[id] is .Name(_) || g.nodes[id] is .Text(_) { return false }
+    let dest = items(g, id)?
+    if dest.len() < 2 { fail invalid("incomplete destination") }
+    !retained.contains(dest[0])
+}
+
+priv fn copy_annotations(mut g: Graph, page: u64, source: u64, retained: Set<u64>) fails { Error } {
+    let annots = lookup(g, source, "Annots")
+    if annots == 0 { return }
+    let original = items(g, annots)?.to_vec()
+    let copies: Vec<u64> = Vec.with_capacity(original.len())
+    for annotation in original {
+        let kind = lookup(g, annotation, "Subtype")
+        if !named(g, kind, "Link") { fail unsupported("copying non-link annotations") }
+        let copy = copy_dict(mut g, annotation)?
+        g.indirect[copy] = 1
+        if lookup(g, annotation, "P") != 0 { put(mut g, copy, "P", page)? }
+        // A null page inside a destination array is still a broken link.
+        if lost_target(g, lookup(g, annotation, "Dest"), retained)? { put(mut g, copy, "Dest", 0)? }
+        let action = lookup(g, annotation, "A")
+        if action != 0 {
+            expect_dict(g, action, "invalid link action")?
+            if named(g, lookup(g, action, "S"), "GoTo") && lost_target(g, lookup(g, action, "D"), retained)? {
+                put(mut g, copy, "A", 0)?
+            }
+        }
+        copies.push(copy)
+    }
+    let list = add(mut g, .List(move copies))
+    put(mut g, page, "Annots", list)?
+}
+
+priv fn unsigned(g: Graph, id: u64) -> u64 fails { Error } {
+    let .Scalar(s) = g.nodes[id] else { fail invalid("expected an unsigned integer") }
+    std.num.parse_u64(s) catch { _ => fail invalid("unsigned integer") }
+}
+
+priv fn has_annotations(g: Graph, page: u64) -> bool fails { Error } {
+    let annots = lookup(g, page, "Annots")
+    if annots == 0 { return false }
+    items(g, annots)?.len() > 0
+}
+
+priv fn has_form_fields(g: Graph) -> bool fails { Error } {
+    let form = lookup(g, g.root, "AcroForm")
+    if form == 0 { return false }
+    expect_dict(g, form, "invalid /AcroForm")?
+    if lookup(g, form, "XFA") != 0 { return true }
+    let fields = lookup(g, form, "Fields")
+    if fields == 0 { return false }
+    items(g, fields)?.len() > 0
+}
+
+priv fn clear_inherited(mut g: Graph, node: u64) fails { Error } {
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        if lookup(g, node, key) != 0 { put(mut g, node, key, 0)? }
+    }
+}
+
+priv fn label_ranges(g: Graph, labels: u64) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    expect_dict(g, labels, "invalid page labels")?
+    if lookup(g, labels, "Kids") != 0 { fail unsupported("nested page label tree") }
+    let nums = items(g, lookup(g, labels, "Nums"))?.to_vec()
+    if nums.len() == 0 || nums.len() % 2 != 0 { fail invalid("page label pairs") }
+    let base: Vec<u64> = Vec.filled(g.leaves.len(), 0)
+    let rule: Vec<u64> = Vec.filled(g.leaves.len(), 0)
+    let end = g.leaves.len()
+    for i in 0..nums.len() / 2 {
+        let j = nums.len() - 2 * (i + 1)
+        let first = unsigned(g, nums[j])?
+        if first >= end { fail invalid("page label ranges") }
+        for k in first..end {
+            base[k] = first
+            rule[k] = nums[j + 1]
+        }
+        end = first
+    }
+    (move base, move rule)
+}
+
+priv fn remap_labels(mut g: Graph, order: [Slot]) fails { Error } {
+    let labels = lookup(g, g.root, "PageLabels")
+    if labels == 0 { return }
+    let (base, rule) = label_ranges(g, labels)?
+    if rule[0] == 0 { fail invalid("missing first page label") }
+    let pairs: Vec<u64> = []
+    for i in 0..order.len() {
+        let source = order[i].source
+        if i > 0 && order[i - 1].source + 1 == source && base[source] != source { continue }
+        let label = copy_dict(mut g, rule[source])?
+        if lookup(g, label, "S") != 0 {
+            let start = lookup(g, label, "St")
+            let first = if start == 0 { 1u64 } else { unsigned(g, start)? }
+            let delta = source - base[source]
+            if first == 0 || first > std.i64.MAX.to_u64() - delta { fail invalid("page label start") }
+            let value = first + delta
+            let n = add(mut g, .Scalar("$value"))
+            put(mut g, label, "St", n)?
+        }
+        pairs.push(add(mut g, .Scalar("$i")))
+        pairs.push(label)
+    }
+    let list = add(mut g, .List(move pairs))
+    put(mut g, labels, "Nums", list)?
+}
+
+priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Destination]) fails { Error } {
+    let tree = lookup(g, g.root, "Pages")
+    let retained: Set<u64> = Set.new()
+    if reorder {
+        for slot in order { let _ = retained.insert(g.leaves[slot.source]) }
+        if has_form_fields(g)? || lookup(g, g.root, "StructTreeRoot") != 0 {
+            fail unsupported("reordering fields or tagged pages")
+        }
+        remap_labels(mut g, order)?
+        if destinations.len() == 0 { prune_destinations(mut g, retained)? }
+    }
+    let pages: Vec<u64> = Vec.with_capacity(order.len())
+    let first: Vec<u64> = Vec.filled(g.leaves.len(), 0)
+    let all_detached = true
+    for i in 0..order.len() {
+        let slot = order[i]
+        let pos = i.to_i64()
+        let old = g.leaves[slot.source]
+        let page = if slot.page != 0 {
+            slot.page
+        } else if reorder {
+            detached(mut g, old) catch { e => fail at_page(e, pos) }
+        } else {
+            old
+        }
+        if slot.page == 0 && !reorder { all_detached = false }
+        if slot.turn != 0 {
+            let annotated = has_annotations(g, old) catch { e => fail at_page(e, pos) }
+            if annotated { fail at_page(unsupported("rotating annotated pages"), pos) }
+            let degrees = (slot.base % 360 + slot.turn + 360) % 360
+            let rotation = add(mut g, .Scalar("$degrees"))
+            put(mut g, page, "Rotate", rotation) catch { e => fail at_page(e, pos) }
+        }
+        if reorder {
+            put(mut g, page, "Parent", tree) catch { e => fail at_page(e, pos) }
+            copy_annotations(mut g, page, old, retained) catch { e => fail at_page(e, pos) }
+        }
+        pages.push(page)
+        if first[slot.source] == 0 { first[slot.source] = page }
+    }
+    if destinations.len() > 0 {
+        let by_occurrence: Map<u64, u64> = Map.with_capacity(order.len())
+        for i in 0..order.len() { by_occurrence.insert(order[i].occurrence, pages[i]) }
+        for dest in destinations {
+            let .Some(target) = by_occurrence.get_cloned(dest.occurrence) else {
+                fail request("removed outline target")
+            }
+            g.nodes[dest.ref] = .Alias(target)
+        }
+    }
+    // Old references in destinations point at the first surviving occurrence.
+    for i in 0..g.leaves.len() {
+        let old = g.leaves[i]
+        if first[i] != old { g.nodes[old] = .Alias(first[i]) }
+    }
+    if reorder {
+        clear_inherited(mut g, tree)?
+        let count = add(mut g, .Scalar("${pages.len()}"))
+        let kids = add(mut g, .List(move pages))
+        put(mut g, tree, "Count", count)?
+        put(mut g, tree, "Kids", kids)?
+    } else if all_detached {
+        for page in pages {
+            let parent = lookup(g, page, "Parent")
+            for _ in 0..pdf.MAX_DEPTH {
+                if parent == 0 { break }
+                clear_inherited(mut g, parent)?
+                parent = lookup(g, parent, "Parent")
+            }
+        }
+    }
+}
+
+priv fn checked(move data: std.bytes.Bytes, count: u64) -> Document fails { Error } {
+    let result = open(move data)?
+    errdefer result.close()
+    let pages = result.pages()
+    if pages.len() != count { fail invalid("unexpected output page count") }
+    for i in 0..count { let _ = pages.get(i.to_i64())? }
+
+    // Blood 0.0.28 check_doc clears the object cache and retains validation objects in the arena.
+    let bytes = result.bytes()
+    let probe = pdf.parse_doc(bytes) catch { e => fail failure(e, .None) }
+    let _ = pdf.check_doc(bytes, mut probe) catch { e => fail failure(e, .None) }
+    result
+}
+
+pub fn Draft.finish(move draft: Draft) -> Document fails { Error } {
+    let count = draft.work[0].order.len()
+    if count == 0 { fail request("empty output document") }
+    let n = draft.work[0].graph.leaves.len()
+    let identity = unchanged(draft.work[0], n)
+    if identity {
+        let original = std.mem.replace(mut draft.work[0].graph.backing, std.bytes.Bytes.new())
+        return checked(move original, count)?
+    }
+    let reorder = draft.work[0].composed || !same_order(draft.work[0], n)
+    let order = std.mem.take(mut draft.work[0].order)
+    let destinations = std.mem.take(mut draft.work[0].destinations)
+    arrange(mut draft.work[0].graph, order.view_of(), reorder, destinations.view_of())?
+    checked(serialize(draft.work[0].graph)?, count)?
+}

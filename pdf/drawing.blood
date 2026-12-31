@@ -1,0 +1,144 @@
+namespace x.pdf
+
+pub struct Drawing {
+    pub bounds: Rect,
+    pub commands: std.bytes.Bytes,
+}
+
+@derive(Copy)
+pub struct Form {
+    priv owner: u64,
+    priv node: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    pub a: f64 = 1.0,
+    pub b: f64 = 0.0,
+    pub c: f64 = 0.0,
+    pub d: f64 = 1.0,
+    pub e: f64 = 0.0,
+    pub f: f64 = 0.0,
+}
+
+priv fn box_node(mut g: Graph, rect: Rect) -> u64 fails { Error } {
+    if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 { fail request("empty rectangle") }
+    let coords: Vec<u64> = []
+    for value in [rect.x0, rect.y0, rect.x1, rect.y1] {
+        coords.push(add(mut g, .Scalar(decimal(value)?)))
+    }
+    add(mut g, .List(move coords))
+}
+
+priv fn blank(mut work: Work, size: Size) fails { Error } {
+    let source = work.graph.leaves.len()
+    if source >= pdf.MAX_PAGES || work.order.len() >= pdf.MAX_PAGES { fail limit("page count") }
+    if size.width > 14400.0 || size.height > 14400.0 { fail request("page exceeds 14400 points") }
+    let rect = Rect { x0: 0.0, y0: 0.0, x1: size.width, y1: size.height }
+    let media = box_node(mut work.graph, rect)?
+    let kind = add(mut work.graph, .Name("Page"))
+    let resources = add(mut work.graph, .Dict([]))
+    let page = indirect(mut work.graph, .Dict([
+        Field { key: "Type", value: kind }, Field { key: "MediaBox", value: media },
+        Field { key: "Resources", value: resources },
+    ]))
+    append_labels(mut work.graph, source, [])?
+    work.graph.leaves.push(page)
+    work.order.push(Slot {
+        source, occurrence: work.next_occurrence, instance: .None, base: 0,
+        revision: std.sync.next_unique_id(),
+    })
+    work.next_occurrence += 1
+    work.composed = true
+    work.keep_original = false
+}
+
+pub fn EditPages.add_blank(mut pages: EditPages, size: Size) -> EditPage from { pages } fails { Error } {
+    blank(mut pages.work[0], size)?
+    pages.last()?
+}
+
+// A self-contained vector drawing cannot depend on the caller's resource dictionary.
+priv fn vector_token(bytes: [u8], t: Token) fails { Error } {
+    if t.kind is .Int(_) || t.kind is .Real { return }
+    if !(t.kind is .Kw) { fail request("expected a vector command") }
+    let op = std.bytes.to_str_ascii(bytes[t.start..t.end]) ?? ""
+    match op {
+        "q" | "Q" | "cm" | "G" | "g" | "RG" | "rg" | "K" | "k" | "w" |
+        "m" | "l" | "c" | "v" | "y" | "h" | "re" | "W" | "W*" |
+        "S" | "s" | "f" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {},
+        _ => fail unsupported("vector operator"),
+    }
+}
+
+pub fn Draft.add_form(mut draft: Draft, move drawing: Drawing) -> Form fails { Error } {
+    let Drawing { bounds, commands } = move drawing
+    if commands.len() > pdf.MAX_STREAM_DECODE { fail limit("drawing bytes") }
+    let trace = empty_trace()
+    walk_bytes(draft.work[0].graph, mut trace, 0, 0, std.u64.MAX, "", NO_SPAN, "", commands.into_vec(), true)?
+    let content = std.mem.take(mut trace.frames[0].bytes)
+    let bbox = box_node(mut draft.work[0].graph, bounds)?
+    let subtype = add(mut draft.work[0].graph, .Name("Form"))
+    let kind = add(mut draft.work[0].graph, .Name("XObject"))
+    let resources = add(mut draft.work[0].graph, .Dict([]))
+    let dict = add(mut draft.work[0].graph, .Dict([
+        Field { key: "Type", value: kind }, Field { key: "Subtype", value: subtype },
+        Field { key: "BBox", value: bbox }, Field { key: "Resources", value: resources },
+    ]))
+    let node = stream(mut draft.work[0].graph, dict, move content)?
+    Form { owner: draft.work[0].id, node }
+}
+
+priv fn commands(mut graph: Graph, value: str) -> u64 fails { Error } {
+    let dict = add(mut graph, .Dict([]))
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(value)
+    stream(mut graph, dict, bytes.into_vec())?
+}
+
+priv fn place_form(mut g: Graph, slot: Slot, form: Form, matrix: Matrix) -> u64 fails { Error } {
+    let transform = ""
+    for n in [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f] {
+        transform.push(decimal(n)?)
+        transform.push(" ")
+    }
+    let old = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
+    let page = detached(mut g, old)?
+    let r = lookup(g, page, "Resources")
+    let resources = copy_dict_or_empty(mut g, r)?
+    let x = lookup(g, resources, "XObject")
+    let objects = copy_dict_or_empty(mut g, x)?
+    let key = "V${form.node}"
+    if lookup(g, objects, key) != 0 && lookup(g, objects, key) != form.node {
+        key = "V${form.node}_$page"
+        if lookup(g, objects, key) != 0 { fail unsupported("Form name collision") }
+    }
+    put(mut g, objects, key, form.node)?
+    put(mut g, resources, "XObject", objects)?
+    put(mut g, page, "Resources", resources)?
+    let previous = lookup(g, page, "Contents")
+    let content: Vec<u64> = []
+    if previous != 0 {
+        content.push(commands(mut g, "q\n")?)
+        if g.nodes[previous] is .List(ids) {
+            for id in ids { content.push(id) }
+        } else {
+            content.push(previous)
+        }
+        content.push(commands(mut g, "\nQ\n")?)
+    }
+    content.push(commands(mut g, "q ${transform}cm /$key Do Q\n")?)
+    let id = if content.len() == 1 { content[0] } else { add(mut g, .List(move content)) }
+    put(mut g, page, "Contents", id)?
+    page
+}
+
+pub fn EditPage.place(mut page: EditPage, form: Form, transform: Matrix) fails { Error } {
+    if form.owner != page.work[0].id { fail request("foreign Form") }
+    let slot = page.work[0].order[page.offset]
+    let id = place_form(mut page.work[0].graph, slot, form, transform)?
+    page.work[0].order[page.offset].page = id
+    page.work[0].order[page.offset].revision = std.sync.next_unique_id()
+    page.work[0].keep_original = false
+    page.trace = .None
+}

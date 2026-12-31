@@ -1,0 +1,100 @@
+namespace x.pdf
+
+/// An immutable input. Consume it with close or into_bytes.
+pub linear struct Document {
+    priv source: std.bytes.Bytes,
+    priv version: Version,
+    priv index: Vec<pdf.PageInfo>,
+    priv cache: Mutex<pdf.Doc>,
+}
+
+/// A page number in an error is the resolved, zero-based position.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { reason: str },
+    Missing { name: str },
+    BadIndex { index: i64, length: u64 },
+    Malformed { page: Option<i64>, reason: str },
+    Unsupported { page: Option<i64>, feature: str },
+    Limit { page: Option<i64>, reason: str },
+}
+
+priv fn failure(e: pdf.Error, page: Option<i64>) -> Error {
+    match e {
+        .Unsupported { what } => .Unsupported { page, feature: what.clone() },
+        .LimitExceeded { .. } | .DepthLimitExceeded => .Limit { page, reason: pdf.format_pdf_error(e) },
+        _ => .Malformed { page, reason: pdf.format_pdf_error(e) },
+    }
+}
+
+/// Validate the page tree once. The cache holds parsed objects, never edits.
+pub fn open(move bytes: std.bytes.Bytes) -> Document fails { Error } {
+    let data = bytes.view_of()
+    let doc = pdf.parse_doc(data) catch { e => fail failure(e, .None) }
+    let index = pdf.collect_pages_strict(data, mut doc) catch { e => fail failure(e, .None) }
+    let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    check_signatures(data, mut doc, root)?
+    let version = effective_version(data, mut doc, root)?
+    Document { source: move bytes, version, index: move index, cache: Mutex.new(move doc) }
+}
+
+priv fn at_page(e: Error, page: i64) -> Error {
+    match e {
+        .Malformed { page: .None, reason } => .Malformed { page: .Some(page), reason: reason.clone() },
+        .Unsupported { page: .None, feature } => .Unsupported { page: .Some(page), feature: feature.clone() },
+        .Limit { page: .None, reason } => .Limit { page: .Some(page), reason: reason.clone() },
+        other => other.clone(),
+    }
+}
+
+// Scan every entry in dict for key, rejecting duplicates even when one value is null.
+priv fn strict_doc_entry(
+    data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8],
+) -> Option<pdf.ObjId> fails { Error } {
+    let cur = dict
+    for _ in 0..pdf.MAX_DEPTH {
+        match pdf.arena_get(doc.arena, cur) {
+            .Dict { start, len } => {
+                let found: Option<pdf.ObjId> = .None
+                let pool = doc.arena.pool()
+                let objstm = doc.objstm_pool.view_of()
+                let entries = doc.arena.entries()
+                for i in 0..len.to_u64() {
+                    let e = entries[start.to_u64() + i]
+                    if pdf.span_eq(data, pool, objstm, e.key, key) {
+                        if found is .Some(_) { fail invalid("duplicate dictionary key") }
+                        found = .Some(e.val)
+                    }
+                }
+                let .Some(id) = found else { return .None }
+                let value = pdf.resolve_obj(data, mut doc, id) catch { e => fail failure(e, .None) }
+                return if pdf.arena_get(doc.arena, value) is .Null { .None } else { .Some(value) }
+            },
+            .Stream { dict: inner, .. } => cur = inner,
+            _ => return .None,
+        }
+    }
+    fail limit("dictionary depth")
+}
+
+// In a PDF dictionary null and a missing key have the same meaning.
+priv fn entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(id) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key) else { return .None }
+    let value = pdf.resolve_obj(data, mut doc, id)?
+    if pdf.arena_get(doc.arena, value) is .Null { .None } else { .Some(value) }
+}
+
+pub fn Document.bytes(doc: Document) -> [u8] from { doc } {
+    doc.source.view_of()
+}
+
+pub fn Document.into_bytes(move doc: Document) -> std.bytes.Bytes {
+    let Document { source, version: _, index: _, cache } = move doc
+    let _ = cache.into_inner()
+    move source
+}
+
+pub fn Document.close(move doc: Document) {
+    let _ = doc.into_bytes()
+}

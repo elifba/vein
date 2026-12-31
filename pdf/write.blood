@@ -1,0 +1,293 @@
+namespace x.pdf
+
+priv struct Writer {
+    priv output: std.bytes.Bytes,
+    priv numbers: Vec<u64>,
+    priv queue: Vec<u64>,
+    priv visits: u64,
+}
+
+priv fn number_for(mut w: Writer, id: u64) -> u64 fails { Error } {
+    if w.numbers[id] == 0 {
+        if w.queue.len() + 1 >= pdf.MAX_XREF_SIZE { fail limit("output objects") }
+        w.queue.push(id)
+        w.numbers[id] = w.queue.len()
+    }
+    w.numbers[id]
+}
+
+priv fn room(w: Writer, count: u64) fails { Error } {
+    if count > pdf.MAX_FILE_SIZE || w.output.len() > pdf.MAX_FILE_SIZE - count { fail limit("output bytes") }
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, text: [u8]) {
+    let chunk: [u8; 256] = [0u8; 256]
+    let pos: u64 = 0
+    while pos < text.len() {
+        let take = std.num.min<u64>(text.len() - pos, 128)
+        for i in 0..take {
+            let b = text[pos + i]
+            chunk[i * 2] = HEX_LOWER[(b >> 4).to_u64()]
+            chunk[i * 2 + 1] = HEX_LOWER[(b & 15).to_u64()]
+        }
+        out.push_bytes(chunk[0..take * 2])
+        pos += take
+    }
+}
+
+priv fn emit(mut w: Writer, g: Graph, node: u64, depth: u64) fails { Error } {
+    if depth > pdf.MAX_DEPTH || w.visits == 0 { fail limit("output nesting or visits") }
+    w.visits -= 1
+    room(w, 64)?
+    let id = if g.nodes[node] is .Alias(dest) { dest } else { node }
+    if node != 0 && id == 0 { fail unsupported("live reference to omitted page") }
+    if id != 0 && depth != 0 && g.indirect[id] != 0 {
+        let n = number_for(mut w, id)?
+        w.output.push_u64(n)
+        w.output.push_str(" 0 R")
+        return
+    }
+    match g.nodes[id] {
+        .Null => w.output.push_str("null"),
+        .Alias(_) => fail invalid("reference cycle in page mapping"),
+        .Scalar(s) => {
+            room(w, s.len())?
+            w.output.push_str(s)
+        },
+        .Name(name) => {
+            room(w, name.len() + 1)?
+            w.output.push_byte('/')
+            w.output.push_str(name)
+        },
+        .Text(text) => {
+            room(w, text.len() * 2 + 2)?
+            w.output.push_byte('<')
+            push_hex_bytes(mut w.output, text)
+            w.output.push_byte('>')
+        },
+        .List(values) => {
+            w.output.push_byte('[')
+            for i in 0..values.len() {
+                if i != 0 { w.output.push_byte(' ') }
+                emit(mut w, g, values[i], depth + 1)?
+            }
+            w.output.push_byte(']')
+        },
+        .Dict(_) => emit_dict(mut w, g, id, depth, .None)?,
+        .Stream { dict, data } => {
+            if depth != 0 { fail invalid("direct stream") }
+            let bytes = stream_bytes(g, data)
+            emit_dict(mut w, g, dict, depth, .Some(bytes.len()))?
+            room(w, bytes.len() + 32)?
+            w.output.push_str("\nstream\n")
+            w.output.push_bytes(bytes)
+            w.output.push_str("\nendstream")
+        },
+    }
+}
+
+priv fn emit_dict(mut w: Writer, g: Graph, id: u64, depth: u64, length: Option<u64>) fails { Error } {
+    let .Dict(entries) = g.nodes[id] else { fail invalid("missing stream dictionary") }
+    w.output.push_str("<<")
+    for e in entries {
+        if length is .Some(_) && e.key == "Length" { continue }
+        room(w, e.key.len() + 2)?
+        w.output.push_byte('/')
+        w.output.push_str(e.key)
+        w.output.push_byte(' ')
+        emit(mut w, g, e.value, depth + 1)?
+    }
+    if length is .Some(n) {
+        w.output.push_str("/Length ")
+        w.output.push_u64(n)
+    }
+    w.output.push_str(">>")
+}
+
+priv fn push_xref_entry(mut out: std.bytes.Bytes, offset: u64) {
+    let row: [u8; 20] = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', ' ', '0', '0', '0', '0', '0', ' ', 'n', ' ', '\n']
+    let v = offset
+    for i in 0..10 {
+        row[9 - i] = '0' + (v % 10).to_u8()
+        v /= 10
+    }
+    out.push_bytes(row)
+}
+
+priv fn serialize(g: Graph) -> std.bytes.Bytes fails { Error } {
+    let est = 1024 + g.nodes.len() * 24
+    for node in g.nodes {
+        match node {
+            .Stream { data, .. } => {
+                est = std.u64.saturating_add(est, std.u64.saturating_add(stream_len(data), 96))
+            },
+            .Text(bytes) => {
+                est = std.u64.saturating_add(est, std.u64.saturating_add(bytes.len() * 2, 4))
+            },
+            _ => {},
+        }
+    }
+    let cap = std.num.min<u64>(est, pdf.MAX_PREALLOC)
+    let q_cap: u64 = 0
+    for flag in g.indirect {
+        if flag != 0 { q_cap += 1 }
+    }
+    let w = Writer {
+        output: std.bytes.Bytes.with_capacity(cap), numbers: Vec.filled(g.nodes.len(), 0),
+        queue: Vec.with_capacity(q_cap), visits: 8_388_608,
+    }
+    w.output.push_str("%PDF-${g.major}.${g.minor}\n")
+    w.output.push_bytes([37, 226, 227, 207, 211, 10])
+    let root = number_for(mut w, g.root)?
+    let info = if g.info == 0 { 0u64 } else { number_for(mut w, g.info)? }
+    let offsets: Vec<u64> = Vec.with_capacity(q_cap)
+    // Assign each number before following its references. Cycles reuse the first number.
+    while offsets.len() < w.queue.len() {
+        let id = w.queue[offsets.len()]
+        offsets.push(w.output.len())
+        w.output.push_u64(offsets.len())
+        w.output.push_str(" 0 obj\n")
+        emit(mut w, g, id, 0)?
+        w.output.push_str("\nendobj\n")
+    }
+    let start = w.output.len()
+    let count = offsets.len() + 1
+    room(w, 256 + offsets.len() * 20)?
+    w.output.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    w.output.reserve(offsets.len() * 20)
+    for offset in offsets {
+        push_xref_entry(mut w.output, offset)
+    }
+    w.output.push_str("trailer\n<< /Size $count /Root $root 0 R")
+    if info != 0 { w.output.push_str(" /Info $info 0 R") }
+    w.output.push_str(" >>\nstartxref\n$start\n%%EOF\n")
+    move w.output
+}
+
+priv fn flate_options(raw_len: u64, budget: u64) -> std.compress.deflate.Options {
+    let hint = if raw_len <= 209_715 {
+        std.num.min<u64>(budget, std.num.max<u64>(raw_len * 5, 256))
+    } else {
+        0
+    }
+    std.compress.deflate.Options { max_out: budget, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: hint }
+}
+
+priv fn check_flate_tail(tail: [u8]) fails { Error } {
+    let tail_ok = match tail.len() {
+        0 => true,
+        1 => tail[0] == '\n' || tail[0] == '\r',
+        2 => tail[0] == '\r' && tail[1] == '\n',
+        _ => false,
+    }
+    if !tail_ok { fail invalid("invalid compressed stream") }
+}
+
+priv fn inflate_flate_with(
+    bytes: [u8], budget: u64, mut scratch: std.compress.deflate.InflateScratch,
+) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let opts = flate_options(bytes.len(), budget)
+    let res = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(bytes, opts, mut scratch, mut out) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail limit("decoded bytes")
+        std.compress.deflate.Error.BlockLimit => fail limit("deflate blocks")
+        _ => fail invalid("invalid compressed stream")
+    }
+    check_flate_tail(bytes[res.consumed..bytes.len()])?
+    out
+}
+
+priv fn inflate_flate(bytes: [u8], budget: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let opts = flate_options(bytes.len(), budget)
+    let res = std.compress.deflate.inflate_zlib_consumed_into(bytes, opts, mut out) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail limit("decoded bytes")
+        std.compress.deflate.Error.BlockLimit => fail limit("deflate blocks")
+        _ => fail invalid("invalid compressed stream")
+    }
+    check_flate_tail(bytes[res.consumed..bytes.len()])?
+    out
+}
+
+priv fn decoded_with(
+    g: Graph, id: u64, budget: u64, mut scratch: std.compress.deflate.InflateScratch,
+) -> Vec<u8> fails { Error } {
+    let .Stream { data, .. } = g.nodes[id] else { fail invalid("missing stream") }
+    let bytes = stream_bytes(g, data)
+    if lookup(g, id, "F") != 0 { fail unsupported("external stream data") }
+    let filter_node = lookup(g, id, "Filter")
+    let parms_node = lookup(g, id, "DecodeParms")
+    let (filter, parm): (u64, u64) = if filter_node == 0 {
+        (0, 0)
+    } else if g.nodes[filter_node] is .List(fs) {
+        if fs.len() == 0 {
+            (0, 0)
+        } else if fs.len() == 1 {
+            let p = if parms_node == 0 {
+                0
+            } else if g.nodes[parms_node] is .List(ps) {
+                if ps.len() == 0 { 0 } else if ps.len() == 1 { ps[0] } else { fail invalid("invalid DecodeParms") }
+            } else {
+                parms_node
+            }
+            (fs[0], p)
+        } else {
+            fail unsupported("stream filter or predictor")
+        }
+    } else {
+        (filter_node, parms_node)
+    }
+    if filter == 0 {
+        if bytes.len() > budget { fail limit("decoded bytes") }
+        return bytes.to_vec()
+    }
+    if !named(g, filter, "FlateDecode") && !named(g, filter, "Fl") {
+        fail unsupported("stream filter or predictor")
+    }
+    if parm != 0 {
+        if !(g.nodes[parm] is .Dict(_)) { fail invalid("invalid DecodeParms") }
+        let pred = lookup(g, parm, "Predictor")
+        if pred != 0 && unsigned(g, pred)? != 1 {
+            fail unsupported("stream filter or predictor")
+        }
+    }
+    inflate_flate_with(bytes, budget, mut scratch)?
+}
+
+priv fn decoded(g: Graph, id: u64, budget: u64) -> Vec<u8> fails { Error } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    decoded_with(g, id, budget, mut scratch)?
+}
+
+priv fn stream_with(
+    mut g: Graph, dict: u64, move content: Vec<u8>, mut scratch: std.compress.deflate.CompressScratch,
+) -> u64 fails { Error } {
+    if content.len() > pdf.MAX_STREAM_DECODE { fail limit("stream size") }
+    if lookup(g, dict, "F") != 0 { fail unsupported("external stream data") }
+    put(mut g, dict, "DL", 0)?
+    put(mut g, dict, "DecodeParms", 0)?
+    put(mut g, dict, "Filter", 0)?
+    // PNG already compresses the raster. Keep the original payload directly accessible.
+    let png: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if content.len() > 64 && !std.bytes.eq(content[0..8], png) {
+        let compressed: Vec<u8> = Vec.with_capacity(content.len() + 64)
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(content, 1, mut scratch, mut compressed)
+        if compressed.len() < content.len() {
+            let filter = add(mut g, .Name("FlateDecode"))
+            put(mut g, dict, "Filter", filter)?
+            if g.major == 1 && g.minor < 2 { g.minor = 2 }
+            return indirect(mut g, .Stream { dict, data: .Owned(move compressed) })
+        }
+    }
+    indirect(mut g, .Stream { dict, data: .Owned(move content) })
+}
+
+priv fn stream(mut g: Graph, dict: u64, move content: Vec<u8>) -> u64 fails { Error } {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    stream_with(mut g, dict, move content, mut scratch)?
+}

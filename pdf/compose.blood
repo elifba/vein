@@ -1,0 +1,165 @@
+namespace x.pdf
+
+pub fn new() -> Draft {
+    let graph = empty_graph(1, 7)
+    let pages = add(mut graph, .Name("Pages"))
+    let catalog = add(mut graph, .Name("Catalog"))
+    let tree = indirect(mut graph, .Dict([Field { key: "Type", value: pages }]))
+    let root = indirect(mut graph, .Dict([Field { key: "Type", value: catalog }, Field { key: "Pages", value: tree }]))
+    graph.root = root
+    let work = Work {
+        id: std.sync.next_unique_id(), keep_original: false, next_occurrence: 0,
+        graph: move graph, order: [], dirty: true, composed: true,
+    }
+    Draft { work: [move work] }
+}
+
+priv fn shifted(id: u64, base: u64) -> u64 { if id == 0 { 0 } else { id + base } }
+
+// Each import has its own identity, including pages referenced only by a link.
+priv fn join(mut g: Graph, move source: Graph) fails { Error } {
+    let offset = g.nodes.len() - 1
+    let bytes = g.backing.len()
+    if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
+        source.backing.len() > pdf.MAX_FILE_SIZE - bytes ||
+        source.leaves.len() > pdf.MAX_PAGES - g.leaves.len() { fail limit("combined document") }
+    if has_form_fields(source)? || lookup(source, source.root, "StructTreeRoot") != 0 {
+        fail unsupported("copying fields or tagged pages")
+    }
+    let labels = lookup(source, source.root, "PageLabels")
+    let rules: Vec<u64> = []
+    if labels != 0 {
+        if lookup(source, labels, "Kids") != 0 { fail unsupported("nested page label tree") }
+        let pairs = items(source, lookup(source, labels, "Nums"))?
+        if pairs.len() == 0 || pairs.len() % 2 != 0 { fail invalid("page label pairs") }
+        let last = 0u64
+        for i in 0..pairs.len() / 2 {
+            let at = unsigned(source, pairs[i * 2])?
+            if at >= source.leaves.len() || (i == 0 && at != 0) || (i > 0 && at <= last) {
+                fail invalid("page label ranges")
+            }
+            last = at
+            expect_dict(source, pairs[i * 2 + 1], "page label")?
+            rules.push(at)
+            rules.push(shifted(pairs[i * 2 + 1], offset))
+        }
+    }
+    let old_count = g.leaves.len()
+    let first = lookup(g, g.root, "PageLabels")
+    if first != 0 {
+        if lookup(g, first, "Kids") != 0 { fail unsupported("nested page label tree") }
+        let _ = items(g, lookup(g, first, "Nums"))?
+    }
+    for i in 1..source.nodes.len() {
+        let v = std.mem.replace(mut source.nodes[i], .Null)
+        let mapped: Value = match move v {
+            .Dict(fields) => {
+                for j in 0..fields.len() { fields[j].value = shifted(fields[j].value, offset) }
+                .Dict(move fields)
+            },
+            .List(values) => {
+                for j in 0..values.len() { values[j] = shifted(values[j], offset) }
+                .List(move values)
+            },
+            .Stream { dict, data } => {
+                let content = match move data {
+                    .Source { start, len } => StreamData.Source { start: bytes + start, len },
+                    .Owned(raw) => StreamData.Owned(move raw),
+                }
+                .Stream { dict: dict + offset, data: move content }
+            },
+            other => move other,
+        }
+        g.nodes.push(move mapped)
+        g.indirect.push(source.indirect[i])
+    }
+    if bytes == 0 {
+        g.backing = move source.backing
+    } else {
+        g.backing.push_bytes(source.backing.view_of())
+    }
+    for leaf in source.leaves { g.leaves.push(leaf + offset) }
+    if source.major > g.major || (source.major == g.major && source.minor > g.minor) {
+        g.major = source.major
+        g.minor = source.minor
+    }
+    append_labels(mut g, old_count, rules.view_of())?
+}
+
+priv fn append_labels(mut g: Graph, base: u64, rules: [u64]) fails { Error } {
+    let labels = lookup(g, g.root, "PageLabels")
+    if labels == 0 && rules.len() == 0 { return }
+    let pairs: Vec<u64> = []
+    let nums = 0u64
+    if labels != 0 {
+        if lookup(g, labels, "Kids") != 0 { fail unsupported("nested page label tree") }
+        nums = lookup(g, labels, "Nums")
+        let _ = items(g, nums)?
+        // A direct array belongs to this tree. Detach a shared indirect array once.
+        if g.indirect[nums] == 0 {
+            let .List(values) = std.mem.replace(mut g.nodes[nums], .Null) else { fail invalid("page labels") }
+            pairs = move values
+        } else {
+            pairs = items(g, nums)?.to_vec()
+            nums = 0
+        }
+    } else {
+        labels = add(mut g, .Dict([]))
+        let root = g.root
+        put(mut g, root, "PageLabels", labels)?
+    }
+    if rules.len() == 0 || (pairs.len() == 0 && base > 0) {
+        let start = if rules.len() == 0 { base } else { 0u64 }
+        let style = add(mut g, .Name("D"))
+        pairs.push(add(mut g, .Scalar("$start")))
+        pairs.push(add(mut g, .Dict([Field { key: "S", value: style }])))
+    }
+    for i in 0..rules.len() / 2 {
+        let start = base + rules[2 * i]
+        pairs.push(add(mut g, .Scalar("$start")))
+        pairs.push(rules[2 * i + 1])
+    }
+    if nums != 0 {
+        g.nodes[nums] = .List(move pairs)
+    } else {
+        let list = add(mut g, .List(move pairs))
+        put(mut g, labels, "Nums", list)?
+    }
+}
+
+pub fn EditPages.extend(mut p: EditPages, doc: Document, indices: [i64]) -> u64 fails { Error } {
+    if indices.len() == 0 { fail request("empty selection") }
+    if indices.len() > pdf.MAX_PAGES - p.len() { fail limit("selection length") }
+    let base = p.work[0].graph.leaves.len()
+    let instance = std.sync.next_unique_id()
+    let slots: Vec<Slot> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        let index = position(indices[i], doc.index.len())?
+        let slot = slot_at(doc, index, p.work[0].next_occurrence + i)
+        slot.source += base
+        slot.instance = .Some(instance)
+        slots.push(slot)
+    }
+    let source = editable(doc)?
+    join(mut p.work[0].graph, move source)?
+    p.work[0].composed = true
+    p.work[0].keep_original = false
+    p.work[0].next_occurrence += indices.len()
+    p.work[0].order.append_move(move slots)
+    instance
+}
+
+pub fn EditPages.append(mut p: EditPages, doc: Document, index: i64) -> u64 fails { Error } {
+    p.extend(doc, [index])?
+}
+
+pub fn EditPages.insert(mut p: EditPages, at: i64, doc: Document, index: i64) -> u64 fails { Error } {
+    let offset = position(at, p.len())?
+    let instance = p.append(doc, index)?
+    let i = p.len() - 1
+    while i > offset {
+        p.work[0].order.swap(i - 1, i)
+        i -= 1
+    }
+    instance
+}
