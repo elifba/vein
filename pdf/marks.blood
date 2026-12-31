@@ -208,7 +208,7 @@ priv fn subpath(mut shape: Shape, rectangle: bool) {
 @derive(Copy, Eq, Show)
 pub enum DeviceColor { Gray(f64), RGB(f64, f64, f64) }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct PathStyle {
     pub width: f64,
     pub stroke: DeviceColor,
@@ -236,6 +236,7 @@ priv fn expect_operator(bytes: [u8], mut lex: Lexer, op: str) fails { Error } {
 
 priv fn device_color(bytes: [u8], mut lex: Lexer, stroke: bool) -> DeviceColor fails { Error } {
     let first = operand(bytes, mut lex)?
+    if first < 0.0 || first > 1.0 { fail invalid("invalid device color") }
     let t = peek_token(bytes, lex) catch { e => fail failure(e, .None) }
     if t.kind is .Kw {
         expect_operator(bytes, mut lex, if stroke { "G" } else { "g" })?
@@ -244,6 +245,7 @@ priv fn device_color(bytes: [u8], mut lex: Lexer, stroke: bool) -> DeviceColor f
     let second = operand(bytes, mut lex)?
     let third = operand(bytes, mut lex)?
     expect_operator(bytes, mut lex, if stroke { "RG" } else { "rg" })?
+    if second < 0.0 || second > 1.0 || third < 0.0 || third > 1.0 { fail invalid("invalid device color") }
     .RGB(first, second, third)
 }
 

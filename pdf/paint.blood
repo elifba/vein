@@ -49,18 +49,32 @@ pub fn Paint.line_width(path: Path, width: f64) -> Paint fails { Error } {
     command(path, .Width, "$text w")
 }
 
-priv fn decimal(width: f64) -> str fails { Error } {
-    if !width.is_finite() { fail request("nonfinite coordinate") }
-    let value = if width == 0.0 { 0.0 } else { width }
-    let text = "$value"
-    if std.bytes.find_byte(text, 0, text.len(), 'e') < text.len() {
-        if value.abs() >= 1.0 { fail unsupported("exponential PDF number") }
-        let fixed = ""
-        std.text.push_f64_trimmed(mut fixed, value, 18)
-        if fixed == "0" || fixed == "-0" { fail unsupported("PDF number underflow") }
-        text = move fixed
+/// PDF numbers have no exponent notation. Preserve every significant digit.
+pub fn decimal(value: f64) -> str fails { Error } {
+    if !value.is_finite() { fail request("nonfinite coordinate") }
+    if value == 0.0 { return "0" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, value)
+    let e = std.bytes.find_byte(s, 0, s.len(), 'e')
+    if e == s.len() { return move s }
+    let pos = e + 1
+    let power = std.bytes.parse_i64(s, 10, mut pos) catch { _ => fail unsupported("invalid decimal exponent") }
+    let out = std.bytes.Bytes.new()
+    if value < 0.0 { out.push_byte('-') }
+    if power < 0 {
+        out.push_str("0.")
+        for _ in 1..(-power).to_u64() { out.push_byte('0') }
     }
-    text
+    let digits = 0i64
+    for i in 0..e {
+        let c = s.byte(i)
+        if c == '.' || c == '-' { continue }
+        if power >= 0 && digits == power + 1 { out.push_byte('.') }
+        out.push_byte(c)
+        digits += 1
+    }
+    while digits <= power { out.push_byte('0'); digits += 1 }
+    std.bytes.to_str(out.view_of()) catch { _ => fail unsupported("invalid decimal") }
 }
 
 priv struct Patch {
@@ -123,9 +137,19 @@ priv fn unused_name(g: Graph, objects: u64, prefix: str, id: u64) -> str {
     move name
 }
 
+/// Names that can be emitted literally and used as portable resource identifiers.
+pub fn portable_name(name: str) -> bool {
+    if name.len() == 0 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c >= '0' && c <= '9' || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
 // Reuse a name only when all calls in this owner agree and no child inherits its resources.
 priv fn bind_children(
-    mut g: Graph, parent: Frame, frames: [Frame], mut revision: Revision,
+    mut g: Graph, parent: Frame, frames: [Frame], mut revision: Revision, capture: bool,
 ) fails { Error } {
     if revision.children.len() == 0 { return }
     let objects = edit_resources(mut g, parent, mut revision, "XObject")?
@@ -141,7 +165,8 @@ priv fn bind_children(
         let key = (child.name.clone(), id)
         let name = if assigned.get_cloned(key) is .Some(existing) { move existing } else {
             let all = counts.get_cloned(key) == parent.counts.get_cloned(child.name)
-            let value = if !parent.lends_resources && all { child.name.clone() } else { unused_name(g, objects, "X", id) }
+            let keep = !parent.lends_resources && all && (!capture || portable_name(child.name))
+            let value = if keep { child.name.clone() } else { unused_name(g, objects, "X", id) }
             put(mut g, objects, value, id)?
             assigned.insert(move key, value.clone())
             move value
@@ -227,7 +252,7 @@ priv fn apply_changes(mut g: Graph, slot: Slot, trace: Trace, changes: [Paint]) 
             revisions[frame.parent].children.push((i, existing))
             continue
         }
-        bind_children(mut g, frame, trace.frames, mut revisions[i])?
+        bind_children(mut g, frame, trace.frames, mut revisions[i], trace.capture)?
         apply_styles(mut g, frame, trace.targets, changes, mut revisions[i])?
         let resources = revisions[i].resources
         if frame.parent == std.u64.MAX {

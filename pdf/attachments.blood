@@ -12,6 +12,7 @@ pub struct Attachments {
     pub visits: u64,
 }
 
+@derive(Copy)
 pub struct EditAttachments {
     priv work: [Work],
 }

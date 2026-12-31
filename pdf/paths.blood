@@ -175,7 +175,7 @@ priv fn invoke(g: Graph, mut trace: Trace, frame: u64, move key: str, token: Spa
     trace.frames[frame].counts.insert(key.clone(), count + 1)
     trace.path.push(Invocation { resource: key.clone(), occurrence: count, marker: marker.clone() })
     let saved = trace.graphics
-    let ink = trace.ink
+    let ink = trace.ink.clone()
     let optional = trace.optional
     if trace.inspect {
         trace.calls.push(FormCall { parent: frame, resource: key.clone(), inherited: own == 0 })
@@ -184,7 +184,7 @@ priv fn invoke(g: Graph, mut trace: Trace, frame: u64, move key: str, token: Spa
     }
     walk_stream(g, mut trace, target, child, frame, move key, token, marker.clone())?
     trace.graphics = saved
-    trace.ink = ink
+    trace.ink = move ink
     trace.optional = optional
     let _ = trace.path.try_pop()
 }
@@ -260,7 +260,7 @@ priv fn record_painted_path(
                 fail unsupported("non-isolatable path context")
             }
         }
-        trace.samples.push(trace.ink)
+        trace.samples.push(trace.ink.clone())
     }
     trace.rows.push(PathRow {
         frame, marker: marker.clone(), operator: op.clone(), ordinal: trace.targets.len(),

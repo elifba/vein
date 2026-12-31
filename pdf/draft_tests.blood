@@ -905,7 +905,10 @@ test "X12: line_width formats small decimals, normalizes -0.0, and merges wrappe
     assert (try Paint.line_width(path, -1.0)) is .Err(.Invalid { .. })
     assert (try Paint.line_width(path, std.f64.NAN)) is .Err(.Invalid { .. })
     assert (try Paint.line_width(path, std.f64.INFINITY)) is .Err(.Invalid { .. })
-    assert (try Paint.line_width(path, 1e-300)) is .Err(.Unsupported { .. })
+    let _ = Paint.line_width(path, 1e-300)?
+    for value in [1e-300f64, -1.23e-19, 1e22, -1.234567890123456e20] {
+        assert numeric_value(decimal(value)?)? == value
+    }
     let small = Paint.line_width(path, 0.00001)?
     let sc = Paint.stroke_color(path, RGB { red: 255, green: 0, blue: 0 })?
     let fc = Paint.fill_color(path, RGB { red: 0, green: 0, blue: 255 })?
@@ -927,7 +930,7 @@ test "X12: line_width formats small decimals, normalizes -0.0, and merges wrappe
     defer zout.close()
     let zg = editable(zout)?
     let zdata = decoded(zg, lookup(zg, zg.leaves[0], "Contents"), 256)?
-    assert std.bytes.eq(zdata, "q 0.0 w 0 0 10 10 re S Q")
+    assert std.bytes.eq(zdata, "q 0 w 0 0 10 10 re S Q")
 }
 
 test "X15 and X16: edit errors include page index and non-dict link action fails" {
@@ -1485,4 +1488,38 @@ test "capture applies the active clip to stroke bounds and rejects mixed content
     let leaves = copy.pages()
     let leaf = leaves.first()?
     assert (try leaf.capture()) is .Err(.Unsupported { .. })
+}
+
+priv fn capture_stroke(commands: str, crop: str = "[100 100 0 0]") fails { Error } {
+    let source = "$commands /Figure /R BDC 20 20 m 80 80 l S EMC"
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [100 100 0 0] /CropBox $crop >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /bad << /CA 2 >> /low << /ca -1 >> >> >> /Contents 4 0 R >>",
+        "<< /Length ${source.len()} >>\nstream\n$source\nendstream",
+    ]))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let _ = page.capture()?
+    let _ = page.sample(0, .Some(1.0))?
+}
+
+test "capture restores device colors independently and honors both inherited boxes" {
+    capture_stroke("0 0 0 1 k 0 0 0 1 K 0 G 0 0 0 rg")?
+    capture_stroke("0 0 0 1 K 0 0 0 RG 0 g")?
+    assert (try capture_stroke("0 0 0 1 K 0 g")) is .Err(.Unsupported { .. })
+    assert (try capture_stroke("0 0 0 1 k 0 G")) is .Err(.Unsupported { .. })
+    assert (try capture_stroke("", "[90 90 20 20]")) is .Err(.Invalid { .. })
+    for bad in ["-1 G", "0 2 0 rg", "0 0 -1 RG", "/bad gs", "/low gs"] {
+        assert (try capture_stroke(bad)) is .Err(.Malformed { .. })
+    }
+}
+
+test "layer transforms retain tiny signed offsets" {
+    let out = std.bytes.Bytes.new()
+    let layer = Layer { form: Form { owner: 1, node: 1 }, transform: Matrix { e: 1e-19, f: -1e-19 } }
+    draw_layer(mut out, layer, "T")?
+    assert std.bytes.find(out.view_of(), 0, out.len(), "0.0000000000000000001 -0.0000000000000000001 cm") < out.len()
 }

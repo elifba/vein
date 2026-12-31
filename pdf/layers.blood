@@ -89,7 +89,12 @@ priv fn draw_layer(mut out: std.bytes.Bytes, layer: Layer, name: str) fails { Er
         out.push_str("h W n\n")
         if out.len() > pdf.MAX_STREAM_DECODE { fail limit("layer clips") }
     }
-    let m = layer.transform
+    transform(mut out, layer.transform)?
+    out.push_str("/$name Do Q\n")
+    if layer.marker != "" { out.push_str("EMC\n") }
+}
+
+priv fn transform(mut out: std.bytes.Bytes, m: Matrix) fails { Error } {
     if m != (Matrix {}) {
         for n in [m.a, m.b, m.c, m.d, m.e, m.f] {
             out.push_str(decimal(n)?)
@@ -97,8 +102,33 @@ priv fn draw_layer(mut out: std.bytes.Bytes, layer: Layer, name: str) fails { Er
         }
         out.push_str("cm ")
     }
-    out.push_str("/$name Do Q\n")
-    if layer.marker != "" { out.push_str("EMC\n") }
+}
+
+/// Repeat ungrouped page artwork in one Form. Only the new bounds clip the copies.
+pub fn Draft.repeat(
+    mut draft: Draft, bounds: Rect, form: Form, transforms: [Matrix], mut remaining: u64,
+) -> Form fails { Error } {
+    if form.owner != draft.work[0].id { fail request("foreign Form") }
+    if transforms.len() == 0 || transforms.len() > 65_536 { fail limit("copy count") }
+    let g = draft.work[0].graph
+    if lookup(g, form.node, "Matrix") != 0 || lookup(g, form.node, "Group") != 0 {
+        fail unsupported("transformed or grouped artwork")
+    }
+    let resources = lookup(g, form.node, "Resources")
+    let cap = std.num.min<u64>(remaining, pdf.MAX_STREAM_DECODE)
+    let bytes = decoded(g, form.node, cap)?
+    let out = std.bytes.Bytes.new()
+    for matrix in transforms {
+        out.push_str("q ")
+        transform(mut out, matrix)?
+        if out.len() + bytes.len() + 3 > cap { fail limit("repeated artwork") }
+        out.push_bytes(bytes)
+        out.push_str("\nQ\n")
+    }
+    remaining -= out.len()
+    let dict = form_dictionary(mut draft.work[0].graph, bounds, resources)?
+    let node = stream(mut draft.work[0].graph, dict, out.into_vec())?
+    Form { owner: draft.work[0].id, node }
 }
 
 priv fn layer_content(mut work: Work, layers: [Layer]) -> (u64, Vec<u8>) fails { Error } {

@@ -35,6 +35,7 @@ pub struct Draft {
     priv work: Vec<Work>,
 }
 
+@derive(Copy)
 pub struct EditPages {
     priv work: [Work],
 }

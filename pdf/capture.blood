@@ -1,13 +1,13 @@
 namespace x.pdf
 
-@derive(Copy)
 priv struct Ink {
     priv style: PathStyle = PathStyle {
         width: 1.0, stroke: .Gray(0.0), fill: .Gray(0.0), stroke_alpha: 1.0, fill_alpha: 1.0,
     },
     priv miter: f64 = 10.0,
     priv clip: Option<Rect> = .None,
-    priv unknown_color: bool = false,
+    priv unknown_stroke: bool = false,
+    priv unknown_fill: bool = false,
 }
 
 priv fn ink_state(g: Graph, state: u64, mut ink: Ink) fails { Error } {
@@ -19,6 +19,8 @@ priv fn ink_state(g: Graph, state: u64, mut ink: Ink) fails { Error } {
     if stroke != 0 { ink.style.stroke_alpha = scalar_value(g, stroke)? }
     let fill = lookup(g, state, "ca")
     if fill != 0 { ink.style.fill_alpha = scalar_value(g, fill)? }
+    if ink.style.stroke_alpha < 0.0 || ink.style.stroke_alpha > 1.0 ||
+        ink.style.fill_alpha < 0.0 || ink.style.fill_alpha > 1.0 { fail invalid("invalid constant alpha") }
     if ink.style.width < 0.0 || ink.miter < 0.0 { fail invalid("negative line style") }
 }
 
@@ -27,17 +29,23 @@ priv fn track_ink(bytes: [u8], raw: [u8], span: Span, mut trace: Trace, mut st: 
     match op {
         "q" => {
             if st.stack >= 64 { fail limit("capture graphics stack") }
-            st.inks.push(trace.ink)
+            st.inks.push(trace.ink.clone())
         },
         "Q" => {
             let .Some(ink) = st.inks.try_pop() else { fail invalid("unmatched Q") }
-            trace.ink = ink
+            trace.ink = move ink
         },
         "G" | "g" | "RG" | "rg" => {
             let lex = new_lexer(span.start, span.end)
             let stroke = op == "G" || op == "RG"
             let color = device_color(bytes, mut lex, stroke)?
-            if stroke { trace.ink.style.stroke = color } else { trace.ink.style.fill = color }
+            if stroke {
+                trace.ink.style.stroke = color
+                trace.ink.unknown_stroke = false
+            } else {
+                trace.ink.style.fill = color
+                trace.ink.unknown_fill = false
+            }
         },
         "w" | "M" => {
             numbers(st.operands, 1)?
@@ -47,7 +55,9 @@ priv fn track_ink(bytes: [u8], raw: [u8], span: Span, mut trace: Trace, mut st: 
             if op == "M" { trace.ink.miter = n } else { trace.ink.style.width = n }
         },
         "K" | "k" | "CS" | "cs" | "SC" | "sc" | "SCN" | "scn" => {
-            trace.ink.unknown_color = true
+            if op.byte(0) == 'K' || op.byte(0) == 'C' || op.byte(0) == 'S' {
+                trace.ink.unknown_stroke = true
+            } else { trace.ink.unknown_fill = true }
             if trace.active.len() > 0 { fail unsupported("non-device color in vector artwork") }
         },
         "BT" | "sh" => {
@@ -132,7 +142,7 @@ priv fn check_box(g: Graph, id: u64, m: Matrix, box: Rect) fails { Error } {
         for y in [box.y0, box.y1] {
             let px = (m.d * (x - m.e) - m.c * (y - m.f)) / det
             let py = (m.a * (y - m.f) - m.b * (x - m.e)) / det
-            if !(px >= left && px <= right && py >= bottom && py <= top) {
+            if !(px >= left.min(right) && px <= left.max(right) && py >= bottom.min(top) && py <= bottom.max(top)) {
                 fail request("maximum stroke width exceeds export bounds")
             }
         }
@@ -159,6 +169,8 @@ priv fn stroke_bounds(g: Graph, leaf: u64, trace: Trace, i: u64, width: f64) fai
         frame = f.parent
     }
     check_box(g, inherited(g, leaf, "MediaBox")?, Matrix {}, box)?
+    let crop = inherited(g, leaf, "CropBox")?
+    if crop != 0 { check_box(g, crop, Matrix {}, box)? }
 }
 
 /// If supplied, max_width is the stroke extent to check in page user units.
@@ -168,7 +180,7 @@ pub fn EditPage.sample(page: EditPage, index: u64, max_width: Option<f64> = .Non
     let target = trace.targets[index]
     let shape = target.shape
     if target.clipped || (!shape.any && !shape.drawn) { fail request("incomplete vector path") }
-    if trace.samples[index].unknown_color { fail unsupported("unknown color space") }
+    if trace.samples[index].unknown_stroke || trace.samples[index].unknown_fill { fail unsupported("unknown color space") }
     let bytes = trace.frames[target.frame].bytes.view_of()
     let op = bytes[target.operator_start]
     let slot = page.work[0].order[page.offset]
@@ -179,7 +191,7 @@ pub fn EditPage.sample(page: EditPage, index: u64, max_width: Option<f64> = .Non
     }
     Sample {
         page: slot.occurrence, revision: slot.revision, ordinal: index,
-        frame: target.frame, style: trace.samples[index].style, matrix: trace.matrices[index],
+        frame: target.frame, style: trace.samples[index].style.clone(), matrix: trace.matrices[index],
         closed: shape.previous && (!shape.drawn || shape.closed || op == 's' || op == 'b'),
     }
 }
