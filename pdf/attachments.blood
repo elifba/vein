@@ -225,6 +225,12 @@ priv fn doc_read_attachment(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId, budge
         },
         .Some(fid) => {
             let objstm = doc.objstm_pool.view_of()
+            if pdf.obj_is_name(data, doc.arena, objstm, fid, "ASCIIHexDecode") ||
+                pdf.obj_is_name(data, doc.arena, objstm, fid, "AHx") {
+                return pdf.decode_stream_with_dict(data, doc.arena, objstm, dict, raw, budget) catch {
+                    e => fail failure(e, .None)
+                }
+            }
             if !pdf.obj_is_name(data, doc.arena, objstm, fid, "FlateDecode") &&
                 !pdf.obj_is_name(data, doc.arena, objstm, fid, "Fl") {
                 fail unsupported("stream filter or predictor")

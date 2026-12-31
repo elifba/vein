@@ -738,6 +738,22 @@ test "X04: read-only attachments work on PDFs with off-tree signatures" {
     assert (try doc.draft()) is .Err(.Unsupported { .. })
 }
 
+test "ASCIIHex attachments use the decoded byte limit" {
+    for filter in ["/ASCIIHexDecode", "[/AHx]"] {
+        let doc = open(fixture_bytes([
+            str_bytes("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.png) 4 0 R] >> >> >>"),
+            str_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 10 10] >>"),
+            str_bytes("<< /Type /Page /Parent 2 0 R >>"),
+            str_bytes("<< /Type /Filespec /F (a.png) /EF << /F 5 0 R >> >>"),
+            stream_obj("/Type /EmbeddedFile /Filter $filter", "89 50 4e47>"),
+        ]))?
+        defer doc.close()
+        let files = doc.attachments()?
+        assert std.bytes.eq(files.get("a.png", 4)?, [137u8, 80, 78, 71])
+        assert (try files.get("a.png", 3)) is .Err(.Limit { .. })
+    }
+}
+
 test "X05: FlateDecode arrays, /Fl, Predictor 1, and trailing EOL decode" {
     let payload = "0 0 1 1 re f"
     let compressed = std.compress.deflate.deflate_zlib_level(payload, 1)
