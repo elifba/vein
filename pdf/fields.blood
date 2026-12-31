@@ -1,61 +1,133 @@
 namespace x.pdf
 
 priv struct FieldSelection {
-    priv widgets: Set<u64> = Set.new(),
+    priv copies: Map<u64, Vec<u64>> = Map.new(),
     priv visited: Set<u64> = Set.new(),
-    priv live: Set<u64> = Set.new(),
     priv remaining: u64 = 65_536,
 }
 
-priv fn filter_fields(mut g: Graph, list: u64, mut selection: FieldSelection, depth: u64) -> u64 fails { Error } {
-    if depth > 32 { fail limit("field depth") }
-    let refs = items(g, list)?
-    if refs.len() > selection.remaining { fail limit("field count") }
-    selection.remaining -= refs.len()
-    let fields = refs.to_vec()
-    let keep: Vec<u64> = []
-    for field in fields {
-        if !selection.visited.insert(field) { fail invalid("repeated form field") }
-        expect_dict(g, field, "form field")?
-        let kids = lookup(g, field, "Kids")
-        if kids == 0 {
-            if !selection.widgets.contains(field) { continue }
-        } else {
-            let children = filter_fields(mut g, kids, mut selection, depth + 1)?
-            if children == 0 { continue }
-            put(mut g, field, "Kids", children)?
+// Keep the original form dictionary for one instance. Combining different default
+// resources would require rewriting appearance strings as well as field names.
+priv fn check_form_defaults(g: Graph, source: Graph, incoming: u64) fails { Error } {
+    let current = lookup(g, g.root, "AcroForm")
+    for key in ["DR", "DA", "Q", "NeedAppearances", "XFA"] {
+        if lookup(g, current, key) != 0 || lookup(source, incoming, key) != 0 {
+            fail unsupported("merging form defaults")
         }
-        let _ = selection.live.insert(field)
-        keep.push(field)
     }
-    if keep.len() == 0 { return 0 }
-    add(mut g, .List(move keep))
 }
 
-priv fn prune_fields(mut g: Graph, order: [Slot]) fails { Error } {
-    let form = lookup(g, g.root, "AcroForm")
-    if lookup(g, form, "XFA") != 0 { fail unsupported("reordering XFA pages") }
-    let selection = FieldSelection {}
-    for slot in order {
-        let annots = lookup(g, g.leaves[slot.source], "Annots")
-        if annots == 0 { continue }
-        let refs = items(g, annots)?
-        if refs.len() > selection.remaining { fail limit("widget references") }
-        selection.remaining -= refs.len()
-        for item in refs {
-            if named(g, lookup(g, item, "Subtype"), "Widget") { let _ = selection.widgets.insert(item) }
+priv fn merge_fields(mut g: Graph, incoming: u64) fails { Error } {
+    let root = g.root
+    if !has_form_fields(g)? {
+        put(mut g, root, "AcroForm", incoming)?
+        return
+    }
+    let form = lookup(g, root, "AcroForm")
+    for key in ["Fields", "CO"] {
+        let extra = lookup(g, incoming, key)
+        if extra == 0 { continue }
+        let existing = lookup(g, form, key)
+        let values = if existing == 0 { Vec<u64>.new() } else { items(g, existing)?.to_vec() }
+        let refs = items(g, extra)?
+        if values.len() + refs.len() > 65_536 { fail limit("merged field count") }
+        for item in refs { values.push(item) }
+        let list = add(mut g, .List(move values))
+        put(mut g, form, key, list)?
+    }
+}
+
+priv fn copy_widget(mut g: Graph, original: u64, page: u64, mut fields: FieldSelection) -> u64 fails { Error } {
+    if fields.remaining == 0 { fail limit("widget references") }
+    fields.remaining -= 1
+    let widget = if fields.copies.contains(original) { copy_dict(mut g, original)? } else { original }
+    g.indirect[widget] = 1
+    if lookup(g, original, "P") != 0 { put(mut g, widget, "P", page)? }
+    let _ = fields.copies.update_or_insert(original, || -> Vec<u64> { [widget] }, |mut list: Vec<u64>| { list.push(widget) })
+    widget
+}
+
+// Group the nth occurrence of each child under the nth occurrence of its parent.
+priv fn filter_field(mut g: Graph, field: u64, mut selection: FieldSelection, depth: u64) -> Vec<u64> fails { Error } {
+    if depth > 32 { fail limit("field depth") }
+    if selection.remaining == 0 { fail limit("field count") }
+    selection.remaining -= 1
+    if !selection.visited.insert(field) { fail invalid("repeated form field") }
+    expect_dict(g, field, "form field")?
+    let kids = lookup(g, field, "Kids")
+    if kids == 0 { return selection.copies.get_cloned(field) ?? [] }
+    if selection.copies.contains(field) { fail invalid("widget with child fields") }
+    let refs = items(g, kids)?
+    if refs.len() > selection.remaining { fail limit("field count") }
+    let children = refs.to_vec()
+    let groups: Vec<Vec<u64>> = []
+    for child in children {
+        let copies = filter_field(mut g, child, mut selection, depth + 1)?
+        for i in 0..copies.len() {
+            if i == groups.len() { groups.push([]) }
+            groups[i].push(copies[i])
         }
     }
-    let fields = lookup(g, form, "Fields")
-    let kept = filter_fields(mut g, fields, mut selection, 0)?
-    let list = if kept == 0 { add(mut g, .List([])) } else { kept }
+    let parents: Vec<u64> = []
+    for i in 0..groups.len() {
+        let parent = if i == 0 { field } else {
+            if selection.remaining == 0 { fail limit("field copies") }
+            selection.remaining -= 1
+            copy_dict(mut g, field)?
+        }
+        g.indirect[parent] = 1
+        let group = std.mem.take(mut groups[i])
+        for child in group { put(mut g, child, "Parent", parent)? }
+        let list = add(mut g, .List(move group))
+        put(mut g, parent, "Kids", list)?
+        parents.push(parent)
+    }
+    selection.copies.insert(field, parents.clone())
+    move parents
+}
+
+priv fn distinct_fields(mut g: Graph, roots: [u64]) fails { Error } {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let suffix = 1u64
+    for field in roots {
+        let id = lookup(g, field, "T")
+        if id == 0 { continue }
+        let .Text(bytes) = g.nodes[id] else { fail invalid("field name") }
+        let name = pdf_text(bytes)?
+        if names.insert(name.clone()) { continue }
+        loop {
+            suffix += 1
+            let candidate = "$name-$suffix"
+            if !names.insert(candidate.clone()) { continue }
+            let key = add(mut g, .Text(encode_text(candidate)?))
+            put(mut g, field, "T", key)?
+            break
+        }
+    }
+}
+
+priv fn prune_fields(mut g: Graph, mut selection: FieldSelection) fails { Error } {
+    let form = lookup(g, g.root, "AcroForm")
+    if lookup(g, form, "XFA") != 0 { fail unsupported("reordering XFA pages") }
+    let fields = items(g, lookup(g, form, "Fields"))?
+    if fields.len() > selection.remaining { fail limit("field count") }
+    let roots = fields.to_vec()
+    let keep: Vec<u64> = []
+    for field in roots { keep.append_move(filter_field(mut g, field, mut selection, 0)?) }
+    distinct_fields(mut g, keep)?
+    let list = add(mut g, .List(move keep))
     put(mut g, form, "Fields", list)?
     let order_id = lookup(g, form, "CO")
     if order_id != 0 {
         let refs = items(g, order_id)?
         if refs.len() > selection.remaining { fail limit("field calculation order") }
         let live: Vec<u64> = []
-        for field in refs { if selection.live.contains(field) { live.push(field) } }
+        for field in refs {
+            if selection.copies.get_view(field) is .Some(copies) {
+                if copies.len() > selection.remaining - live.len() { fail limit("field calculation order") }
+                for copy in copies { live.push(copy) }
+            }
+        }
         let calc = add(mut g, .List(move live))
         put(mut g, form, "CO", calc)?
     }

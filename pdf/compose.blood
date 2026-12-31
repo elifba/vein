@@ -26,9 +26,10 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
     if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
         source.backing.len() > pdf.MAX_FILE_SIZE - bytes ||
         source.leaves.len() > pdf.MAX_PAGES - g.leaves.len() { fail limit("combined document") }
-    if has_form_fields(source)? || lookup(source, source.root, "StructTreeRoot") != 0 {
-        fail unsupported("copying fields or tagged pages")
-    }
+    if lookup(source, source.root, "StructTreeRoot") != 0 { fail unsupported("copying tagged pages") }
+    let form = if has_form_fields(source)? { lookup(source, source.root, "AcroForm") } else { 0u64 }
+    if lookup(source, form, "XFA") != 0 { fail unsupported("copying XFA fields") }
+    if form != 0 && has_form_fields(g)? { check_form_defaults(g, source, form)? }
     bind_links(mut source)?
     let labels = lookup(source, source.root, "PageLabels")
     let rules: Vec<u64> = []
@@ -92,6 +93,7 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
         g.major = source.major
         g.minor = source.minor
     }
+    if form != 0 { merge_fields(mut g, form + offset)? }
     append_labels(mut g, old_count, rules.view_of())?
 }
 

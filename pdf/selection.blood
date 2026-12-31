@@ -30,7 +30,7 @@ priv fn lost_target(g: Graph, id: u64, retained: Set<u64>) -> bool fails { Error
 }
 
 priv fn copy_annotations(
-    mut g: Graph, page: u64, source: u64, retained: Set<u64>, repeated: bool, imported: bool,
+    mut g: Graph, page: u64, source: u64, retained: Set<u64>, mut fields: FieldSelection, imported: bool,
 ) fails { Error } {
     let annots = lookup(g, source, "Annots")
     if annots == 0 { return }
@@ -38,8 +38,8 @@ priv fn copy_annotations(
     let copies: Vec<u64> = Vec.with_capacity(original.len())
     for annotation in original {
         let kind = lookup(g, annotation, "Subtype")
-        if !repeated && named(g, kind, "Widget") {
-            copies.push(annotation)
+        if named(g, kind, "Widget") {
+            copies.push(copy_widget(mut g, annotation, page, mut fields)?)
             continue
         }
         if !named(g, kind, "Link") { fail unsupported("copying non-link annotations") }
@@ -143,14 +143,11 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
     if reorder {
         for slot in order { let _ = retained.insert(g.leaves[slot.source]) }
         if lookup(g, g.root, "StructTreeRoot") != 0 { fail unsupported("reordering tagged pages") }
-        if has_form_fields(g)? {
-            if retained.len() != order.len() { fail unsupported("duplicating form fields") }
-            prune_fields(mut g, order)?
-        }
         remap_labels(mut g, order)?
         if destinations.len() == 0 { prune_destinations(mut g, retained)? }
     }
     let pages: Vec<u64> = Vec.with_capacity(order.len())
+    let fields = FieldSelection {}
     let first: Vec<u64> = Vec.filled(g.leaves.len(), 0)
     let all_detached = true
     for i in 0..order.len() {
@@ -177,12 +174,16 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
         if reorder {
             put(mut g, page, "Parent", tree) catch { e => fail at_page(e, pos) }
             let imported = (slot.instance ?? 0) != 0
-            copy_annotations(mut g, page, old, retained, retained.len() != order.len(), imported) catch {
+            copy_annotations(mut g, page, old, retained, mut fields, imported) catch {
                 e => fail at_page(e, pos)
             }
         }
         pages.push(page)
         if first[slot.source] == 0 { first[slot.source] = page }
+    }
+    if reorder && has_form_fields(g)? {
+        if fields.copies.is_empty() && retained.len() != order.len() { fail unsupported("duplicating unplaced fields") }
+        prune_fields(mut g, mut fields)?
     }
     if destinations.len() > 0 {
         let by_occurrence: Map<u64, u64> = Map.with_capacity(order.len())

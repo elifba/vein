@@ -1303,8 +1303,8 @@ test "label lookup keeps empty prefixes and distinguishes a missing first rule" 
     assert label_number("A", 27, 8)? == "AA"
 }
 
-test "page removal filters nested fields and their calculation order" {
-    let source = open(fixture([
+priv fn field_pages() -> std.bytes.Bytes {
+    fixture([
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /CO [7 0 R 6 0 R] >> >>",
         "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /Resources << >> /MediaBox [0 0 10 10] >>",
         "<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>",
@@ -1312,7 +1312,11 @@ test "page removal filters nested fields and their calculation order" {
         "<< /FT /Tx /T (Group) /Kids [6 0 R 7 0 R] >>",
         "<< /Type /Annot /Subtype /Widget /T (A) /Parent 5 0 R /P 3 0 R /Rect [0 0 5 5] >>",
         "<< /Type /Annot /Subtype /Widget /T (B) /Parent 5 0 R /P 4 0 R /Rect [0 0 5 5] >>",
-    ]))?
+    ])
+}
+
+test "page removal filters nested fields and their calculation order" {
+    let source = open(field_pages())?
     defer source.close()
     let draft = source.select([1])?
     let output = draft.finish()?
@@ -1325,4 +1329,39 @@ test "page removal filters nested fields and their calculation order" {
     assert children.len() == 1 && order.len() == 1 && children[0] == order[0]
     assert lookup(g, children[0], "P") == g.leaves[0]
     assert items(g, lookup(g, g.leaves[0], "Annots"))?[0] == children[0]
+}
+
+test "repeated pages and separate imports have independent widgets and field trees" {
+    let source = open(field_pages())?
+    defer source.close()
+    let draft = new()
+    let pages = draft.pages()
+    let _ = pages.extend(source, [0, 1, 0])?
+    let _ = pages.extend(source, [1])?
+    let output = draft.finish()?
+    defer output.close()
+    let g = editable(output)?
+    let form = lookup(g, g.root, "AcroForm")
+    let roots = items(g, lookup(g, form, "Fields"))?
+    assert roots.len() == 3
+    let widgets: Vec<u64> = []
+    let parents = [0u64, 0, 1, 2]
+    for i in 0..4 {
+        let page = g.leaves[i]
+        let widget = items(g, lookup(g, page, "Annots"))?[0]
+        assert lookup(g, widget, "P") == page
+        let parent = roots[parents[i]]
+        assert lookup(g, widget, "Parent") == parent
+        let kids = items(g, lookup(g, parent, "Kids"))?
+        assert kids[if i == 1 { 1u64 } else { 0u64 }] == widget
+        widgets.push(widget)
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for root in roots {
+        let .Text(bytes) = g.nodes[lookup(g, root, "T")] else { fail invalid("missing field name") }
+        assert names.insert(pdf_text(bytes)?)
+    }
+    let order = items(g, lookup(g, form, "CO"))?
+    assert order.len() == 4 && widgets[0] != widgets[2] && widgets[1] != widgets[3]
+    assert order[0] == widgets[1] && order[1] == widgets[0] && order[2] == widgets[2] && order[3] == widgets[3]
 }
