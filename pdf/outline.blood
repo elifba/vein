@@ -14,7 +14,7 @@ priv struct Destination {
     priv occurrence: u64,
 }
 
-priv fn outline_entries(g: Graph) -> Vec<(u64, u64)> fails { Error } {
+priv fn outline_entries(g: Graph, once: bool = false) -> Vec<(u64, u64)> fails { Error } {
     let todo: Vec<(u64, u64)> = []
     let root = lookup(g, g.root, "Outlines")
     if root != 0 { expect_dict(g, root, "outline root")? }
@@ -24,7 +24,10 @@ priv fn outline_entries(g: Graph) -> Vec<(u64, u64)> fails { Error } {
     while todo.try_pop() is .Some((node, depth)) {
         if node == 0 { continue }
         if depth >= pdf.MAX_DEPTH || seen.len() >= 65_536 { fail limit("outline traversal") }
-        if !seen.insert(node) { fail invalid("outline cycle") }
+        if !seen.insert(node) {
+            if once { continue }
+            fail invalid("outline cycle")
+        }
         expect_dict(g, node, "outline item")?
         out.push((node, depth))
         todo.push((lookup(g, node, "Next"), depth))
@@ -183,4 +186,81 @@ pub fn Draft.set_outline(mut draft: Draft, headings: [Heading]) fails { Error } 
     draft.work[0].destinations = move destinations
     if headings.len() > 0 { draft.require_version(Version { major: 1, minor: 2 })? }
     draft.work[0].dirty = true
+}
+
+priv fn resolve_dest(g: Graph, id: u64, pairs: [u64]) -> u64 fails { Error } {
+    let dest = id
+    if g.nodes[id] is .Name(key) {
+        dest = lookup(g, lookup(g, g.root, "Dests"), key)
+    } else if g.nodes[id] is .Text(key) {
+        dest = 0
+        let lo = 0u64
+        let hi = pairs.len() / 2
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let .Text(name) = g.nodes[pairs[2 * mid]] else { fail invalid("destination name") }
+            match std.bytes.cmp(name, key) {
+                .Less => lo = mid + 1,
+                .Greater => hi = mid,
+                .Equal => { dest = pairs[2 * mid + 1]; break },
+            }
+        }
+    }
+    if g.nodes[dest] is .Dict(_) { lookup(g, dest, "D") } else { dest }
+}
+
+/// Read the original local outline for composition. Visit each node once and leave nonlocal targets unset.
+pub fn Draft.source_outline(draft: Draft) -> Vec<Heading> fails { Error } {
+    let g = draft.work[0].graph
+    let entries = outline_entries(g, true)?
+    if entries.len() == 0 { return [] }
+    let names = name_pairs(g, "Dests")?
+    let indexes: Map<u64, i64> = Map.with_capacity(g.leaves.len())
+    for i in 0..g.leaves.len() { indexes.insert(g.leaves[i], i.to_i64()) }
+    let out: Vec<Heading> = []
+    let remaining = pdf.MAX_STREAM_DECODE
+    for entry in entries {
+        let (node, depth) = entry
+        let dest = resolve_dest(g, local_dest(g, node)?, names)?
+        let page: Option<i64> = .None
+        if g.nodes[dest] is .List(values) && values.len() > 0 {
+            let target = values[0]
+            if g.nodes[target] is .Scalar(n) {
+                let parsed: Option<u64> = try std.num.parse_u64(n)
+                if parsed is .Some(index) && index < g.leaves.len() { page = .Some(index.to_i64()) }
+            } else { page = indexes.get_cloned(target) }
+        }
+        let title = if g.nodes[lookup(g, node, "Title")] is .Text(bytes) {
+            if bytes.len() > remaining { fail limit("outline text") }
+            remaining -= bytes.len()
+            pdf_text(bytes)?
+        } else { "" }
+        out.push(Heading { title: move title, page, depth })
+    }
+    move out
+}
+
+// The merged catalog does not carry the source's destination namespace.
+priv fn bind_links(mut g: Graph) fails { Error } {
+    if lookup(g, g.root, "Dests") == 0 && lookup(g, lookup(g, g.root, "Names"), "Dests") == 0 { return }
+    let names = name_pairs(g, "Dests")?
+    let remaining = 65_536u64
+    for i in 0..g.leaves.len() {
+        let annots = lookup(g, g.leaves[i], "Annots")
+        if annots == 0 { continue }
+        let refs = items(g, annots)?
+        if refs.len() > remaining { fail limit("link references") }
+        remaining -= refs.len()
+        let links = refs.to_vec()
+        for link in links {
+            if !named(g, lookup(g, link, "Subtype"), "Link") { continue }
+            let dest = local_dest(g, link)?
+            if !(g.nodes[dest] is .Name(_)) && !(g.nodes[dest] is .Text(_)) { continue }
+            let array = resolve_dest(g, dest, names)?
+            let action = lookup(g, link, "A")
+            if action == 0 { put(mut g, link, "Dest", array)? }
+            else if array == 0 { put(mut g, link, "A", 0)? }
+            else { put(mut g, action, "D", array)? }
+        }
+    }
 }

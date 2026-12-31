@@ -1,12 +1,14 @@
 namespace x.pdf
 
-pub fn new() -> Draft {
+/// Number pages without a source label by their final position when requested.
+pub fn new(numbered: bool = false) -> Draft {
     let graph = empty_graph(1, 7)
     let pages = add(mut graph, .Name("Pages"))
     let catalog = add(mut graph, .Name("Catalog"))
     let tree = indirect(mut graph, .Dict([Field { key: "Type", value: pages }]))
     let root = indirect(mut graph, .Dict([Field { key: "Type", value: catalog }, Field { key: "Pages", value: tree }]))
     graph.root = root
+    if numbered { let _ = automatic_label(mut graph) }
     let work = Work {
         id: std.sync.next_unique_id(), keep_original: false, next_occurrence: 0,
         graph: move graph, order: [], dirty: true, composed: true,
@@ -19,13 +21,15 @@ priv fn shifted(id: u64, base: u64) -> u64 { if id == 0 { 0 } else { id + base }
 // Each import has its own identity, including pages referenced only by a link.
 priv fn join(mut g: Graph, move source: Graph) fails { Error } {
     let offset = g.nodes.len() - 1
-    let bytes = g.backing.len()
+    let shared = g.backing.len() == source.backing.len() && std.bytes.eq(g.backing.view_of(), source.backing.view_of())
+    let bytes = if shared { 0u64 } else { g.backing.len() }
     if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
         source.backing.len() > pdf.MAX_FILE_SIZE - bytes ||
         source.leaves.len() > pdf.MAX_PAGES - g.leaves.len() { fail limit("combined document") }
     if has_form_fields(source)? || lookup(source, source.root, "StructTreeRoot") != 0 {
         fail unsupported("copying fields or tagged pages")
     }
+    bind_links(mut source)?
     let labels = lookup(source, source.root, "PageLabels")
     let rules: Vec<u64> = []
     if labels != 0 {
@@ -35,13 +39,18 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
         let last = 0u64
         for i in 0..pairs.len() / 2 {
             let at = unsigned(source, pairs[i * 2])?
-            if at >= source.leaves.len() || (i == 0 && at != 0) || (i > 0 && at <= last) {
+            if at >= source.leaves.len() || (i > 0 && at <= last) {
                 fail invalid("page label ranges")
+            }
+            if i == 0 && at != 0 {
+                rules.push(0)
+                rules.push(0)
             }
             last = at
             expect_dict(source, pairs[i * 2 + 1], "page label")?
             rules.push(at)
-            rules.push(shifted(pairs[i * 2 + 1], offset))
+            let rule = pairs[i * 2 + 1]
+            rules.push(if rule == source.automatic_label { 0u64 } else { shifted(rule, offset) })
         }
     }
     let old_count = g.leaves.len()
@@ -73,9 +82,9 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
         g.nodes.push(move mapped)
         g.indirect.push(source.indirect[i])
     }
-    if bytes == 0 {
+    if g.backing.len() == 0 {
         g.backing = move source.backing
-    } else {
+    } else if !shared {
         g.backing.push_bytes(source.backing.view_of())
     }
     for leaf in source.leaves { g.leaves.push(leaf + offset) }
@@ -86,9 +95,17 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
     append_labels(mut g, old_count, rules.view_of())?
 }
 
+priv fn automatic_label(mut g: Graph) -> u64 {
+    if g.automatic_label == 0 {
+        let style = add(mut g, .Name("D"))
+        g.automatic_label = add(mut g, .Dict([Field { key: "S", value: style }]))
+    }
+    g.automatic_label
+}
+
 priv fn append_labels(mut g: Graph, base: u64, rules: [u64]) fails { Error } {
     let labels = lookup(g, g.root, "PageLabels")
-    if labels == 0 && rules.len() == 0 { return }
+    if labels == 0 && rules.len() == 0 && g.automatic_label == 0 { return }
     let pairs: Vec<u64> = []
     let nums = 0u64
     if labels != 0 {
@@ -110,14 +127,17 @@ priv fn append_labels(mut g: Graph, base: u64, rules: [u64]) fails { Error } {
     }
     if rules.len() == 0 || (pairs.len() == 0 && base > 0) {
         let start = if rules.len() == 0 { base } else { 0u64 }
-        let style = add(mut g, .Name("D"))
-        pairs.push(add(mut g, .Scalar("$start")))
-        pairs.push(add(mut g, .Dict([Field { key: "S", value: style }])))
+        let rule = automatic_label(mut g)
+        if pairs.len() == 0 || pairs[pairs.len() - 1] != rule {
+            pairs.push(add(mut g, .Scalar("$start")))
+            pairs.push(rule)
+        }
     }
     for i in 0..rules.len() / 2 {
         let start = base + rules[2 * i]
         pairs.push(add(mut g, .Scalar("$start")))
-        pairs.push(rules[2 * i + 1])
+        let rule = rules[2 * i + 1]
+        pairs.push(if rule == 0 { automatic_label(mut g) } else { rule })
     }
     if nums != 0 {
         g.nodes[nums] = .List(move pairs)
@@ -128,20 +148,47 @@ priv fn append_labels(mut g: Graph, base: u64, rules: [u64]) fails { Error } {
 }
 
 pub fn EditPages.extend(mut p: EditPages, doc: Document, indices: [i64]) -> u64 fails { Error } {
+    p.merge(doc.draft()?, indices)?
+}
+
+pub struct FileCopy {
+    pub name: str,
+    pub key: str,
+    pub rename: bool = false,
+}
+
+/// Transfer edited pages and selected file specifications without an intermediate PDF.
+pub fn EditPages.merge(mut p: EditPages, move draft: Draft, indices: [i64], files: [FileCopy] = []) -> u64 fails { Error } {
     if indices.len() == 0 { fail request("empty selection") }
     if indices.len() > pdf.MAX_PAGES - p.len() { fail limit("selection length") }
+    let .Some(work) = draft.work.try_pop() else { fail request("missing draft") }
     let base = p.work[0].graph.leaves.len()
+    let offset = p.work[0].graph.nodes.len() - 1
     let instance = std.sync.next_unique_id()
     let slots: Vec<Slot> = Vec.with_capacity(indices.len())
     for i in 0..indices.len() {
-        let index = position(indices[i], doc.index.len())?
-        let slot = slot_at(doc, index, p.work[0].next_occurrence + i)
+        let index = position(indices[i], work.order.len())?
+        let slot = work.order[index].clone()
+        slot.occurrence = p.work[0].next_occurrence + i
+        slot.revision = std.sync.next_unique_id()
         slot.source += base
+        slot.page = shifted(slot.page, offset)
         slot.instance = .Some(instance)
         slots.push(slot)
     }
-    let source = editable(doc)?
+    let Work { graph: source, .. } = move work
+    let specs: Vec<u64> = []
+    if files.len() != 0 {
+        let entries = directory(source)?
+        let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        for i in 0..entries.len() / 2 { names.insert(file_key(source, entries[i * 2])?, entries[i * 2 + 1]) }
+        for file in files {
+            let .Some(spec) = names.get_cloned(file.name) else { fail .Missing { name: file.name.clone() } }
+            specs.push(spec + offset)
+        }
+    }
     join(mut p.work[0].graph, move source)?
+    if files.len() != 0 { import_files(mut p.work[0].graph, files, specs)? }
     p.work[0].composed = true
     p.work[0].keep_original = false
     p.work[0].next_occurrence += indices.len()

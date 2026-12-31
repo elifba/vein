@@ -32,6 +32,7 @@ priv struct Graph {
     priv major: u8,
     priv minor: u8,
     priv leaves: Vec<u64>,
+    priv automatic_label: u64 = 0,
 }
 
 priv fn stream_bytes(g: Graph, data: StreamData) -> [u8] from { g, data } {

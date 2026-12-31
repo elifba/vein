@@ -161,3 +161,54 @@ test "a catalog can raise the output version of an imported page" {
     defer result.close()
     assert std.bytes.eq(result.bytes()[0..8], "%PDF-2.0")
 }
+
+test "merge carries edited pages, numbered gaps and selected file specifications" {
+    let source = open(file_tree())?
+    defer source.close()
+    let labeled = open(linked())?
+    defer labeled.close()
+    let edited = source.draft()?
+    let edit = edited.pages()
+    let page = edit.first()?
+    page.rotate(90)?
+    let draft = new(true)
+    let tree = draft.pages()
+    let copies = [FileCopy { name: "a", key: "image", rename: true }, FileCopy { name: "z", key: "other" }]
+    let _ = tree.merge(move edited, [0, 0], copies)?
+    let _ = tree.extend(labeled, [1])?
+    let _ = tree.add_blank(Size { width: 28800.0, height: 14400.0 })?
+    tree.reorder([0, 2, 1, 3])?
+    let labels = draft.labels(128, 16)?
+    assert labels == [.Some("1"), .Some("Leaf 2"), .Some("3"), .Some("4")]
+    draft.add_xmp("<x/>")?
+    let doc = draft.finish()?
+    defer doc.close()
+    assert doc.pages().get(2)?.rotation() == 90
+    assert doc.pages().last()?.visible_size().width == 28800.0
+    assert doc.draft()?.labels(128, 16)? == labels
+    let files = doc.attachments()?
+    assert files.file_names("image")?.unicode == .Some("image")
+    assert files.file_names("other")?.file == .Some("z.txt")
+    assert std.bytes.eq(files.get("image", 3)?.view_of(), "old")
+}
+
+test "local headings and links resolve the source name tree before merging" {
+    let source = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(home) [3 0 R /Fit]] >> >> /Outlines << /First 4 0 R >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 40 40] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [<< /Subtype /Link /Rect [0 0 1 1] /Dest (home) >>] >>",
+        "<< /Title (A) /Next 4 0 R /A << /S /GoTo /D (home) >> >>",
+    ]))?
+    defer source.close()
+    let draft = source.draft()?
+    let headings = draft.source_outline()?
+    assert headings.len() == 1 && headings[0].page == .Some(0)
+    let out = new()
+    let tree = out.pages()
+    let _ = tree.merge(move draft, [0, 0])?
+    let saved = out.finish()?
+    defer saved.close()
+    let g = editable(saved)?
+    let second = items(g, lookup(g, g.leaves[1], "Annots"))?[0]
+    assert items(g, lookup(g, second, "Dest"))?[0] == g.leaves[0]
+}

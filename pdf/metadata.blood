@@ -151,6 +151,7 @@ pub fn Draft.labels(draft: Draft, max_bytes: u64, max_label: u64) -> Vec<Option<
         let source = slot.source
         let rule = rules[source]
         if rule == 0 { result.push(.None); continue }
+        let delta = if rule == g.automatic_label { result.len() } else { source - base[source] }
         expect_dict(g, rule, "page label")?
         let prefix = lookup(g, rule, "P")
         let label = if g.nodes[prefix] is .Text(bytes) { pdf_text(bytes)? } else { "" }
@@ -160,7 +161,7 @@ pub fn Draft.labels(draft: Draft, max_bytes: u64, max_label: u64) -> Vec<Option<
             let start = lookup(g, rule, "St")
             let first = if start == 0 { 1u64 } else { unsigned(g, start)? }
             if first == 0 || first > 1_000_000 { fail limit("page label start") }
-            let suffix = label_number(style, first + source - base[source], bound - label.len())?
+            let suffix = label_number(style, first + delta, bound - label.len())?
             label.push(suffix)
         }
         if label.len() > bound { fail limit("page label length") }
@@ -168,4 +169,20 @@ pub fn Draft.labels(draft: Draft, max_bytes: u64, max_label: u64) -> Vec<Option<
         result.push(.Some(move label))
     }
     move result
+}
+
+/// Install a caller-supplied XMP packet in a catalog without existing metadata.
+pub fn Draft.add_xmp(mut draft: Draft, packet: str) fails { Error } {
+    let root = draft.work[0].graph.root
+    if lookup(draft.work[0].graph, root, "Metadata") != 0 { fail request("catalog already has metadata") }
+    if packet.len() == 0 || packet.len() > pdf.MAX_STREAM_DECODE { fail request("invalid XMP packet size") }
+    let kind = add(mut draft.work[0].graph, .Name("Metadata"))
+    let subtype = add(mut draft.work[0].graph, .Name("XML"))
+    let dict = add(mut draft.work[0].graph, .Dict([
+        Field { key: "Type", value: kind }, Field { key: "Subtype", value: subtype },
+    ]))
+    let stream = indirect(mut draft.work[0].graph, .Stream { dict, data: .Owned(std.bytes.of_str(packet)) })
+    put(mut draft.work[0].graph, root, "Metadata", stream)?
+    draft.require_version(Version { major: 1, minor: 4 })?
+    draft.work[0].dirty = true
 }

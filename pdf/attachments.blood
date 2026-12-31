@@ -260,39 +260,48 @@ priv fn file_key(g: Graph, id: u64) -> str fails { Error } {
 }
 
 priv fn directory(g: Graph) -> Vec<u64> fails { Error } {
+    let pairs = name_pairs(g, "EmbeddedFiles")?
+    for i in 0..pairs.len() / 2 {
+        let _ = file_key(g, pairs[i * 2])?
+        expect_dict(g, pairs[i * 2 + 1], "embedded file specification")?
+    }
+    move pairs
+}
+
+priv fn name_pairs(g: Graph, kind: str) -> Vec<u64> fails { Error } {
     let names = lookup(g, g.root, "Names")
     if names == 0 { return [] }
     expect_dict(g, names, "catalog name dictionary")?
-    let tree = lookup(g, names, "EmbeddedFiles")
+    let tree = lookup(g, names, kind)
     if tree == 0 { return [] }
     let pending: Vec<(u64, u64)> = [(tree, 0)]
     let seen: Set<u64> = Set.new()
     let remaining = MAX_FILE_VISITS - 1
     let out: Vec<u64> = []
-    let previous = ""
     while pending.try_pop() is .Some((node, depth)) {
-        if depth > 32 { fail limit("embedded file tree depth") }
-        if !seen.insert(node) { fail invalid("repeated embedded file node") }
-        expect_dict(g, node, "embedded file tree")?
+        if depth > 32 { fail limit("name tree depth") }
+        if !seen.insert(node) { fail invalid("repeated name tree node") }
+        expect_dict(g, node, "name tree")?
         let list = lookup(g, node, "Names")
         let children = lookup(g, node, "Kids")
         if children != 0 {
-            if list != 0 { fail invalid("embedded file node has both Kids and Names") }
+            if list != 0 { fail invalid("name tree node has both Kids and Names") }
             let kids = items(g, children)?
-            if kids.len() > remaining { fail limit("embedded file tree") }
+            if kids.len() > remaining { fail limit("name tree") }
             remaining -= kids.len()
             for i in 0..kids.len() { pending.push((kids[kids.len() - i - 1], depth + 1)) }
             continue
         }
         let pairs = items(g, list)?
-        if pairs.len() % 2 != 0 { fail invalid("embedded file pairs") }
-        if pairs.len() / 2 > remaining { fail limit("embedded file tree") }
+        if pairs.len() % 2 != 0 { fail invalid("name tree pairs") }
+        if pairs.len() / 2 > remaining { fail limit("name tree") }
         remaining -= pairs.len() / 2
         for i in 0..pairs.len() / 2 {
-            let key = file_key(g, pairs[i * 2])?
-            if out.len() > 0 && key <= previous { fail invalid("duplicate or unordered embedded file keys") }
-            previous = move key
-            expect_dict(g, pairs[i * 2 + 1], "embedded file specification")?
+            let .Text(key) = g.nodes[pairs[i * 2]] else { fail invalid("name tree key") }
+            if out.len() > 0 {
+                let .Text(last) = g.nodes[out[out.len() - 2]] else { fail invalid("name tree key") }
+                if !(std.bytes.cmp(last, key) is .Less) { fail invalid("duplicate or unordered name tree keys") }
+            }
             out.push(pairs[i * 2])
             out.push(pairs[i * 2 + 1])
         }
@@ -506,4 +515,35 @@ pub fn EditAttachments.prune(
     set_directory(mut files.work[0].graph, move keep)?
     files.work[0].dirty = true
     files.work[0].keep_original = false
+}
+
+priv fn import_files(mut g: Graph, files: [FileCopy], specs: [u64]) fails { Error } {
+    let entries = directory(g)?
+    let positions: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new()
+    for i in 0..entries.len() / 2 {
+        let key = entries[i * 2]
+        positions.insert(file_key(g, key)?, (key, entries[i * 2 + 1]))
+    }
+    if files.len() + positions.len() >= MAX_FILE_VISITS { fail limit("embedded file tree") }
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.key.len() == 0 || !std.bytes.is_ascii(file.key) { fail request("invalid file key") }
+        if positions.contains(file.key) { fail request("duplicate embedded file") }
+        let key = add(mut g, .Text(std.bytes.of_str(file.key)))
+        let spec = specs[i]
+        if file.rename {
+            spec = copy_dict(mut g, spec)?
+            g.indirect[spec] = 1
+            put(mut g, spec, "F", key)?
+            put(mut g, spec, "UF", key)?
+        }
+        positions.insert(file.key.clone(), (key, spec))
+    }
+    let pairs: Vec<u64> = []
+    positions.for_each { _, item =>
+        let (key, spec) = item
+        pairs.push(key)
+        pairs.push(spec)
+    }
+    set_directory(mut g, move pairs)?
 }

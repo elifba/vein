@@ -29,7 +29,9 @@ priv fn lost_target(g: Graph, id: u64, retained: Set<u64>) -> bool fails { Error
     !retained.contains(dest[0])
 }
 
-priv fn copy_annotations(mut g: Graph, page: u64, source: u64, retained: Set<u64>, repeated: bool) fails { Error } {
+priv fn copy_annotations(
+    mut g: Graph, page: u64, source: u64, retained: Set<u64>, repeated: bool, imported: bool,
+) fails { Error } {
     let annots = lookup(g, source, "Annots")
     if annots == 0 { return }
     let original = items(g, annots)?.to_vec()
@@ -44,12 +46,12 @@ priv fn copy_annotations(mut g: Graph, page: u64, source: u64, retained: Set<u64
         let copy = copy_dict(mut g, annotation)?
         g.indirect[copy] = 1
         if lookup(g, annotation, "P") != 0 { put(mut g, copy, "P", page)? }
-        // A null page inside a destination array is still a broken link.
-        if lost_target(g, lookup(g, annotation, "Dest"), retained)? { put(mut g, copy, "Dest", 0)? }
+        // Imports keep the destination array. Its omitted page becomes null during remapping.
+        if !imported && lost_target(g, lookup(g, annotation, "Dest"), retained)? { put(mut g, copy, "Dest", 0)? }
         let action = lookup(g, annotation, "A")
         if action != 0 {
             expect_dict(g, action, "invalid link action")?
-            if named(g, lookup(g, action, "S"), "GoTo") && lost_target(g, lookup(g, action, "D"), retained)? {
+            if !imported && named(g, lookup(g, action, "S"), "GoTo") && lost_target(g, lookup(g, action, "D"), retained)? {
                 put(mut g, copy, "A", 0)?
             }
         }
@@ -115,12 +117,14 @@ priv fn remap_labels(mut g: Graph, order: [Slot]) fails { Error } {
     let pairs: Vec<u64> = []
     for i in 0..order.len() {
         let source = order[i].source
+        let automatic = rule[source] == g.automatic_label
+        if automatic && i > 0 && rule[order[i - 1].source] == g.automatic_label { continue }
         if i > 0 && order[i - 1].source + 1 == source && base[source] != source { continue }
         let label = copy_dict(mut g, rule[source])?
         if lookup(g, label, "S") != 0 {
             let start = lookup(g, label, "St")
             let first = if start == 0 { 1u64 } else { unsigned(g, start)? }
-            let delta = source - base[source]
+            let delta = if automatic { i } else { source - base[source] }
             if first == 0 || first > std.i64.MAX.to_u64() - delta { fail invalid("page label start") }
             let value = first + delta
             let n = add(mut g, .Scalar("$value"))
@@ -153,7 +157,9 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
         let slot = order[i]
         let pos = i.to_i64()
         let old = g.leaves[slot.source]
-        let page = if slot.page != 0 {
+        let page = if slot.page != 0 && reorder {
+            detached(mut g, slot.page) catch { e => fail at_page(e, pos) }
+        } else if slot.page != 0 {
             slot.page
         } else if reorder {
             detached(mut g, old) catch { e => fail at_page(e, pos) }
@@ -170,7 +176,10 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
         }
         if reorder {
             put(mut g, page, "Parent", tree) catch { e => fail at_page(e, pos) }
-            copy_annotations(mut g, page, old, retained, retained.len() != order.len()) catch { e => fail at_page(e, pos) }
+            let imported = (slot.instance ?? 0) != 0
+            copy_annotations(mut g, page, old, retained, retained.len() != order.len(), imported) catch {
+                e => fail at_page(e, pos)
+            }
         }
         pages.push(page)
         if first[slot.source] == 0 { first[slot.source] = page }

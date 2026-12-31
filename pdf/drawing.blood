@@ -33,8 +33,9 @@ priv fn box_node(mut g: Graph, rect: Rect) -> u64 fails { Error } {
 priv fn blank(mut work: Work, size: Size) fails { Error } {
     let source = work.graph.leaves.len()
     if source >= pdf.MAX_PAGES || work.order.len() >= pdf.MAX_PAGES { fail limit("page count") }
-    if size.width > 14400.0 || size.height > 14400.0 { fail request("page exceeds 14400 points") }
-    let rect = Rect { x0: 0.0, y0: 0.0, x1: size.width, y1: size.height }
+    let unit = (size.width.max(size.height) / 14400.0).ceil().max(1.0)
+    if unit > 75000.0 { fail request("page exceeds maximum user unit") }
+    let rect = Rect { x0: 0.0, y0: 0.0, x1: size.width / unit, y1: size.height / unit }
     let media = box_node(mut work.graph, rect)?
     let kind = add(mut work.graph, .Name("Page"))
     let resources = add(mut work.graph, .Dict([]))
@@ -42,6 +43,11 @@ priv fn blank(mut work: Work, size: Size) fails { Error } {
         Field { key: "Type", value: kind }, Field { key: "MediaBox", value: media },
         Field { key: "Resources", value: resources },
     ]))
+    if unit > 1.0 {
+        let value = add(mut work.graph, .Scalar(decimal(unit)?))
+        put(mut work.graph, page, "UserUnit", value)?
+        if work.graph.major == 1 && work.graph.minor < 6 { work.graph.minor = 6 }
+    }
     append_labels(mut work.graph, source, [])?
     work.graph.leaves.push(page)
     work.order.push(Slot {
