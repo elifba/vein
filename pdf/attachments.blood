@@ -8,6 +8,8 @@ priv struct FileEntry {
 pub struct Attachments {
     priv doc: view Document,
     priv entries: Vec<FileEntry>,
+    /// Name tree nodes and file entries inspected when opening the directory.
+    pub visits: u64,
 }
 
 pub struct EditAttachments {
@@ -16,16 +18,17 @@ pub struct EditAttachments {
 
 priv const MAX_FILE_VISITS: u64 = 65_536
 
-priv fn file_nodes(data: [u8], mut doc: pdf.Doc) -> Vec<FileEntry> fails { Error } {
+priv fn file_nodes(data: [u8], mut doc: pdf.Doc, budget: u64) -> (Vec<FileEntry>, u64) fails { Error } {
     let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
-    let .Some(names) = strict_doc_entry(data, mut doc, root, "Names")? else { return [] }
+    let .Some(names) = strict_doc_entry(data, mut doc, root, "Names")? else { return ([], 0) }
     if !(pdf.arena_get(doc.arena, names) is .Dict { .. }) { fail invalid("catalog name dictionary") }
-    let .Some(tree) = strict_doc_entry(data, mut doc, names, "EmbeddedFiles")? else { return [] }
+    let .Some(tree) = strict_doc_entry(data, mut doc, names, "EmbeddedFiles")? else { return ([], 0) }
+    if budget == 0 { fail limit("embedded file tree") }
     let entries: Vec<FileEntry> = []
     let pending: Vec<(pdf.ObjId, u64)> = [(tree, 0)]
     let seen: Set<pdf.ObjId> = Set.new()
-    let remaining = MAX_FILE_VISITS - 1
+    let remaining = budget - 1
     while pending.try_pop() is .Some((node, depth)) {
         if depth > 32 { fail limit("embedded file tree depth") }
         if !seen.insert(node) { fail invalid("repeated embedded file node") }
@@ -66,16 +69,19 @@ priv fn file_nodes(data: [u8], mut doc: pdf.Doc) -> Vec<FileEntry> fails { Error
             entries.push(FileEntry { key: move key, spec })
         }
     }
-    move entries
+    (move entries, budget - remaining)
 }
 
-pub fn Document.attachments(doc: view Document) -> Attachments from { doc } fails { Error } {
+pub fn Document.attachments(
+    doc: view Document, max_visits: u64 = MAX_FILE_VISITS,
+) -> Attachments from { doc } fails { Error } {
     let data = doc.bytes()
-    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Vec<FileEntry>, Error> {
-        try file_nodes(data, mut reader)
+    let budget = std.num.min<u64>(MAX_FILE_VISITS, max_visits)
+    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<(Vec<FileEntry>, u64), Error> {
+        try file_nodes(data, mut reader, budget)
     })
     match move result {
-        .Ok(entries) => Attachments { doc, entries: move entries },
+        .Ok((entries, visits)) => Attachments { doc, entries: move entries, visits },
         .Err(e) => fail move e,
     }
 }

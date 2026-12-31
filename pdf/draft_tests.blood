@@ -1084,7 +1084,9 @@ priv fn file_tree(kids: str = "/Kids [5 0 R 6 0 R]", second: str = "z") -> std.b
 test "nested attachments preserve sibling files and enforce the caller's byte limit" {
     let source = open(file_tree())?
     defer source.close()
-    let files = source.attachments()?
+    assert (try source.attachments(4)) is .Err(.Limit { .. })
+    let files = source.attachments(5)?
+    assert files.visits == 5
     assert files.names().len() == 2
     assert files.file_names("z")?.file == .Some("z.txt")
     assert files.file_names("a")?.unicode == .Some("a")
