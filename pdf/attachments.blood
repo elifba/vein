@@ -78,8 +78,8 @@ pub fn Document.attachments(
 ) -> Attachments from { doc } fails { Error } {
     let data = doc.bytes()
     let budget = std.num.min<u64>(MAX_FILE_VISITS, max_visits)
-    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<(Vec<FileEntry>, u64), Error> {
-        try file_nodes(data, mut reader, budget)
+    let result = doc.cache.with(|mut cache: DocCache| -> Result<(Vec<FileEntry>, u64), Error> {
+        try file_nodes(data, mut cache.doc, budget)
     })
     match move result {
         .Ok((entries, visits)) => Attachments { doc, entries: move entries, visits },
@@ -141,8 +141,8 @@ priv fn spec_names(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId) -> FileNames f
 pub fn Attachments.file_names(files: Attachments, name: str) -> FileNames fails { Error } {
     let spec = file_spec(files, name)?
     let data = files.doc.bytes()
-    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<FileNames, Error> {
-        try spec_names(data, mut doc, spec)
+    let result = files.doc.cache.with(|mut cache: DocCache| -> Result<FileNames, Error> {
+        try spec_names(data, mut cache.doc, spec)
     })
     match move result {
         .Ok(names) => move names,
@@ -172,8 +172,8 @@ priv fn stream_info(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId) -> EmbeddedFi
 pub fn Attachments.info(files: Attachments, name: str) -> EmbeddedFile fails { Error } {
     let spec = file_spec(files, name)?
     let data = files.doc.bytes()
-    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<EmbeddedFile, Error> {
-        try stream_info(data, mut doc, spec)
+    let result = files.doc.cache.with(|mut cache: DocCache| -> Result<EmbeddedFile, Error> {
+        try stream_info(data, mut cache.doc, spec)
     })
     match move result {
         .Ok(info) => move info,
@@ -258,8 +258,8 @@ pub fn Attachments.get(files: Attachments, name: str, max_bytes: u64 = pdf.MAX_S
     let spec = file_spec(files, name)?
     let budget = std.num.min<u64>(max_bytes, pdf.MAX_STREAM_DECODE)
     let data = files.doc.bytes()
-    let result = files.doc.cache.with(|mut doc: pdf.Doc| -> Result<Vec<u8>, Error> {
-        try doc_read_attachment(data, mut doc, spec, budget)
+    let result = files.doc.cache.with(|mut cache: DocCache| -> Result<Vec<u8>, Error> {
+        try doc_read_attachment(data, mut cache.doc, spec, budget)
     })
     match move result {
         .Ok(bytes) => std.bytes.Bytes.from_vec(move bytes),
@@ -484,8 +484,12 @@ priv fn unused_files(
         if id == 0 || !seen.insert(id) { continue }
         match g.nodes[id] {
             .Text(bytes) => {
-                if (try pdf_text(bytes)) is .Ok(text) && candidates.contains(text) {
-                    let _ = named_files.insert(text.clone())
+                if std.bytes.is_ascii(bytes) {
+                    if (try std.bytes.to_str_ascii(bytes)) is .Ok(text) && candidates.contains(text) {
+                        let _ = named_files.insert(move text)
+                    }
+                } else if (try pdf_text(bytes)) is .Ok(text) && candidates.contains(text) {
+                    let _ = named_files.insert(move text)
                 }
             },
             .Alias(node) => { pending.push(node) },

@@ -112,8 +112,8 @@ priv fn read_headings(data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo]) -> Ve
 pub fn Document.outline(doc: Document) -> Vec<Heading> fails { Error } {
     let data = doc.bytes()
     let index = doc.index.view_of()
-    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Vec<Heading>, Error> {
-        try read_headings(data, mut reader, index)
+    let result = doc.cache.with(|mut cache: DocCache| -> Result<Vec<Heading>, Error> {
+        try read_headings(data, mut cache.doc, index)
     })
     match move result {
         .Ok(headings) => move headings,

@@ -82,14 +82,23 @@ priv fn read_token(bytes: [u8], mut lex: Lexer) -> Token fails { Error } {
 
 priv fn operand(bytes: [u8], mut lex: Lexer) -> f64 fails { Error } {
     let t = read_token(bytes, mut lex)?
-    if !(t.kind is .Int(_)) && !(t.kind is .Real) { fail invalid("expected a number") }
-    numeric_value(bytes[t.start..t.end])?
+    match t.kind {
+        .Int(v) => v.to_f64(),
+        .Real => numeric_value(bytes[t.start..t.end])?,
+        _ => fail invalid("expected a number"),
+    }
 }
 
-priv fn concatenate(m: Matrix, bytes: [u8], start: u64, end: u64) -> Matrix fails { Error } {
-    let lex = new_lexer(start, end)
+priv fn concatenate_operands(m: Matrix, bytes: [u8], args: Operands) -> Matrix fails { Error } {
     let v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    for i in 0..6 { v[i] = operand(bytes, mut lex)? }
+    for i in 0..6 {
+        if args.num_int[i] {
+            v[i] = args.num_vals[i].to_f64()
+        } else {
+            let sp = args.num_spans[i]
+            v[i] = numeric_value(bytes[sp.start..sp.end])?
+        }
+    }
     concat(m, v)?
 }
 
@@ -99,56 +108,94 @@ priv fn flag(g: Graph, id: u64) -> bool fails { Error } {
     s == "true"
 }
 
-priv fn graphics_state(g: Graph, state: u64, mut ctx: Graphics) fails { Error } {
-    let blend = lookup(g, state, "BM")
+priv fn graphics_state(g: Graph, state: u64, mut ctx: Graphics) -> bool fails { Error } {
+    let blend = 0u64
+    let mask = 0u64
+    let stroke = 0u64
+    let fill = 0u64
+    let shape = 0u64
+    let has_lw = false
+    if g.nodes[dictionary(g, state)] is .Dict(entries) {
+        for e in entries {
+            match e.key {
+                "BM" => { blend = e.value },
+                "SMask" => { mask = e.value },
+                "OP" => { stroke = e.value },
+                "op" => { fill = e.value },
+                "AIS" => { shape = e.value },
+                "LW" => { has_lw = true },
+                _ => {},
+            }
+        }
+    }
     if blend != 0 { ctx.normal_blend = named(g, blend, "Normal") }
-    let mask = lookup(g, state, "SMask")
     if mask != 0 { ctx.masked = !named(g, mask, "None") }
-    let stroke = lookup(g, state, "OP")
     if stroke != 0 {
         ctx.stroke_overprint = flag(g, stroke)?
         ctx.fill_overprint = ctx.stroke_overprint
     }
-    let fill = lookup(g, state, "op")
     if fill != 0 { ctx.fill_overprint = flag(g, fill)? }
-    let shape = lookup(g, state, "AIS")
     if shape != 0 { ctx.alpha_is_shape = flag(g, shape)? }
+    has_lw
 }
 
-priv fn enter_owner(g: Graph, owner: u64, resources: u64, mut ctx: Graphics, form: bool) fails { Error } {
-    for key in ["ExtGState", "XObject"] {
-        let map = lookup(g, resources, key)
-        if map != 0 && !(g.nodes[map] is .Dict(_)) { fail request("invalid $key resource dictionary") }
+priv fn enter_owner(g: Graph, owner: u64, resources: u64, mut ctx: Graphics, form: bool) -> bool fails { Error } {
+    let ext = 0u64
+    let xobj = 0u64
+    let colors = 0u64
+    if resources != 0 && g.nodes[dictionary(g, resources)] is .Dict(entries) {
+        for e in entries {
+            if e.key == "ExtGState" { ext = e.value }
+            else if e.key == "XObject" { xobj = e.value }
+            else if e.key == "ColorSpace" { colors = e.value }
+        }
     }
-    let group = lookup(g, owner, "Group")
+    if ext != 0 && !(g.nodes[ext] is .Dict(_)) { fail request("invalid ExtGState resource dictionary") }
+    if xobj != 0 && !(g.nodes[xobj] is .Dict(_)) { fail request("invalid XObject resource dictionary") }
+    let group = 0u64
+    let matrix = 0u64
+    if g.nodes[dictionary(g, owner)] is .Dict(entries) {
+        for e in entries {
+            if e.key == "Group" { group = e.value }
+            else if form && e.key == "Matrix" { matrix = e.value }
+        }
+    }
     if group != 0 {
-        let space = lookup(g, group, "CS")
-        let knockout = lookup(g, group, "K")
-        let isolated = lookup(g, group, "I")
-        ctx.isolated_groups = ctx.isolated_groups && named(g, lookup(g, group, "S"), "Transparency") &&
-            isolated != 0 && flag(g, isolated)? && (knockout == 0 || !flag(g, knockout)?) &&
-            (named(g, space, "DeviceGray") || named(g, space, "DeviceRGB"))
+        let g_s = 0u64
+        let g_cs = 0u64
+        let g_k = 0u64
+        let g_i = 0u64
+        if g.nodes[dictionary(g, group)] is .Dict(entries) {
+            for e in entries {
+                if e.key == "S" { g_s = e.value }
+                else if e.key == "CS" { g_cs = e.value }
+                else if e.key == "K" { g_k = e.value }
+                else if e.key == "I" { g_i = e.value }
+            }
+        }
+        ctx.isolated_groups = ctx.isolated_groups && named(g, g_s, "Transparency") &&
+            g_i != 0 && flag(g, g_i)? && (g_k == 0 || !flag(g, g_k)?) &&
+            (named(g, g_cs, "DeviceGray") || named(g, g_cs, "DeviceRGB"))
     }
-    let colors = lookup(g, resources, "ColorSpace")
     ctx.default_colors = colors == 0 || (g.nodes[colors] is .Dict(_) &&
         lookup(g, colors, "DefaultGray") == 0 && lookup(g, colors, "DefaultRGB") == 0)
-    if !form { return }
-    let matrix = lookup(g, owner, "Matrix")
-    if matrix == 0 { return }
+    if !form || matrix == 0 { return false }
     let .List(items) = g.nodes[matrix] else { fail invalid("invalid Form matrix") }
     if items.len() != 6 { fail invalid("invalid Form matrix") }
     let v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     for i in 0..6 { v[i] = scalar_value(g, items[i])? }
     ctx.matrix = concat(ctx.matrix, v)?
+    true
 }
 
 priv fn begin_mark(
-    g: Graph, mut trace: Trace, frame: u64, move tag: str, move property: str, start: u64, st: WalkState,
+    g: Graph, mut dict_cache: Map<u64, Vec<u64>>, mut trace: Trace, frame: u64,
+    move tag: str, move property: str, start: u64, st: WalkState,
 ) fails { Error } {
     if trace.marks.len() >= 500_000 { fail limit("marked content") }
     charge_names(mut trace, tag.len() + property.len())?
-    let props = indexed_lookup(g, mut trace.dict_cache, trace.frames[frame].resources, "Properties")
-    let dict = indexed_lookup(g, mut trace.dict_cache, props, property)
+    let props = indexed_lookup(g, mut dict_cache, trace.frames[frame].resources, "Properties")
+    let dict = indexed_lookup(g, mut dict_cache, props, property)
     let empty = if g.nodes[dict] is .Dict(entries) { entries.len() == 0 } else { false }
     if tag == "OC" { trace.optional += 1 }
     trace.active.push(trace.marks.len())
@@ -176,7 +223,9 @@ pub fn EditPage.content(mut page: EditPage, limits: ContentLimits = ContentLimit
 
 priv fn read_content(mut page: EditPage, limits: ContentLimits, capture: bool) -> Content fails { Error } {
     let slot = page.work[0].order[page.offset]
-    let trace = trace_page(page.work[0].graph, slot, true, limits, capture) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let trace = trace_page(page.work[0].graph, mut page.work[0].caches, slot, true, limits, capture) catch {
+        e => fail at_page(e, page.offset.to_i64())
+    }
     let bytes = std.num.min<u64>(limits.bytes, pdf.MAX_STREAM_DECODE) - trace.remaining
     let paths = Paths {
         chains: std.mem.take(mut trace.chains), rows: std.mem.take(mut trace.rows),
@@ -237,12 +286,17 @@ priv fn expect_operator(bytes: [u8], mut lex: Lexer, op: str) fails { Error } {
 priv fn device_color(bytes: [u8], mut lex: Lexer, stroke: bool) -> DeviceColor fails { Error } {
     let first = operand(bytes, mut lex)?
     if first < 0.0 || first > 1.0 { fail invalid("invalid device color") }
-    let t = peek_token(bytes, lex) catch { e => fail failure(e, .None) }
+    let t = read_token(bytes, mut lex)?
     if t.kind is .Kw {
-        expect_operator(bytes, mut lex, if stroke { "G" } else { "g" })?
+        let op = if stroke { "G" } else { "g" }
+        if !tok_eq(bytes, t, op) { fail request("unexpected operator in isolated path") }
         return .Gray(first)
     }
-    let second = operand(bytes, mut lex)?
+    let second = match t.kind {
+        .Int(v) => v.to_f64(),
+        .Real => numeric_value(bytes[t.start..t.end])?,
+        _ => fail invalid("expected a number"),
+    }
     let third = operand(bytes, mut lex)?
     expect_operator(bytes, mut lex, if stroke { "RG" } else { "rg" })?
     if second < 0.0 || second > 1.0 || third < 0.0 || third > 1.0 { fail invalid("invalid device color") }
@@ -260,7 +314,7 @@ pub fn EditPage.isolated(page: EditPage, mark: Mark) -> IsolatedPath fails { Err
         !mark.balanced || (!target.shape.any && !target.shape.drawn) {
         fail request("expected a complete isolated path")
     }
-    let bytes = trace.frames[target.frame].bytes.view_of()
+    let bytes = frame_bytes(page.work[0].caches.decoded_pool, trace.frames[target.frame])
     if mark.end > bytes.len() { fail request("stale mark") }
     let lex = new_lexer(mark.start, target.start)
     expect_operator(bytes, mut lex, "q")?
@@ -278,11 +332,18 @@ pub fn EditPage.isolated(page: EditPage, mark: Mark) -> IsolatedPath fails { Err
     let g = page.work[0].graph
     let state = target.state
     let .Dict(entries) = g.nodes[state] else { fail request("invalid graphics state") }
-    if entries.len() != 3 || !named(g, lookup(g, state, "Type"), "ExtGState") {
-        fail request("expected a constant alpha state")
+    if entries.len() != 3 { fail request("expected a constant alpha state") }
+    let type_id = 0u64
+    let ca_s = 0u64
+    let ca_f = 0u64
+    for e in entries {
+        if e.key == "Type" { type_id = e.value }
+        else if e.key == "CA" { ca_s = e.value }
+        else if e.key == "ca" { ca_f = e.value }
     }
-    let stroke_alpha = scalar_value(g, lookup(g, state, "CA"))?
-    let fill_alpha = scalar_value(g, lookup(g, state, "ca"))?
+    if !named(g, type_id, "ExtGState") { fail request("expected a constant alpha state") }
+    let stroke_alpha = scalar_value(g, ca_s)?
+    let fill_alpha = scalar_value(g, ca_f)?
     let shape = target.shape
     let slot = page.work[0].order[page.offset]
     IsolatedPath {
@@ -306,16 +367,15 @@ priv fn normalized_number(mut buf: std.bytes.Bytes, raw: [u8]) {
     if last > point + 1 { buf.push_bytes(raw[point..last]) }
 }
 
-/// Exact path operands and the effective matrix. Exclude empty moves and clipping operators.
-pub fn EditPage.geometry(page: EditPage, index: u64) -> (Matrix, str) fails { Error } {
+/// Exact path operands written into `out`, returning the effective matrix.
+pub fn EditPage.geometry_bytes_into(page: EditPage, index: u64, mut out: std.bytes.Bytes) -> Matrix fails { Error } {
     let .Some(trace) = page.trace else { fail request("missing page trace") }
     if index >= trace.matrices.len() { fail request("missing path geometry") }
     let target = trace.targets[index]
-    let bytes = trace.frames[target.frame].bytes.view_of()
+    let bytes = frame_bytes(page.work[0].caches.decoded_pool, trace.frames[target.frame])
     let lex = new_lexer(target.start, target.operator_start)
-    let out = std.bytes.Bytes.new()
-    let start = 0u64
-    let pending = 0u64
+    let start = out.len()
+    let pending = start
     loop {
         let t = read_token(bytes, mut lex)?
         if t.kind is .Eof { break }
@@ -339,8 +399,15 @@ pub fn EditPage.geometry(page: EditPage, index: u64) -> (Matrix, str) fails { Er
         }
     }
     out.truncate(pending)
-    let commands = std.bytes.to_str(out.view_of()) catch { _ => fail invalid("invalid geometry") }
-    (trace.matrices[index], move commands)
+    trace.matrices[index]
+}
+
+/// Exact path operands and the effective matrix. Exclude empty moves and clipping operators.
+pub fn EditPage.geometry(page: EditPage, index: u64) -> (Matrix, str) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let matrix = page.geometry_bytes_into(index, mut out)?
+    let commands = out.into_str() catch { _ => fail invalid("invalid geometry") }
+    (matrix, move commands)
 }
 
 pub fn Paths.operator(paths: Paths, index: u64) -> str fails { Error } {

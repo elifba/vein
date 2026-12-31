@@ -9,7 +9,7 @@ priv struct Field {
 
 priv enum StreamData {
     Owned(Vec<u8>),
-    Source { start: u64, len: u64 },
+    Source { buf: u32, start: u64, len: u64 },
 }
 
 priv enum Value {
@@ -26,7 +26,7 @@ priv enum Value {
 priv struct Graph {
     priv nodes: Vec<Value>,
     priv indirect: Vec<u8>,
-    priv backing: std.bytes.Bytes,
+    priv backings: Vec<std.bytes.Bytes>,
     priv root: u64,
     priv info: u64,
     priv major: u8,
@@ -38,7 +38,7 @@ priv struct Graph {
 priv fn stream_bytes(g: Graph, data: StreamData) -> [u8] from { g, data } {
     match data {
         .Owned(bytes) => bytes.view_of(),
-        .Source { start, len } => g.backing.view_range(start, start + len),
+        .Source { buf, start, len } => g.backings[buf.to_u64()].view_range(start, start + len),
     }
 }
 
@@ -262,7 +262,7 @@ priv fn import_value(
             if data_len > state.remaining { fail limit("stream bytes") }
             state.remaining -= data_len
             let d = import_node(data, mut doc, mut state, dict, depth + 1)?
-            .Stream { dict: d, data: .Source { start: data_start, len: data_len } }
+            .Stream { dict: d, data: .Source { buf: 0u32, start: data_start, len: data_len } }
         },
         _ => fail invalid("invalid object"),
     }
@@ -325,7 +325,7 @@ priv fn empty_graph_with_cap(major: u8, minor: u8, cap: u64) -> Graph {
     let indirect: Vec<u8> = Vec.with_capacity(cap)
     indirect.push(0u8)
     Graph {
-        nodes: move nodes, indirect: move indirect, backing: std.bytes.Bytes.new(),
+        nodes: move nodes, indirect: move indirect, backings: [],
         root: 0, info: 0, leaves: [],
         major, minor,
     }
@@ -335,42 +335,52 @@ priv fn empty_graph(major: u8, minor: u8) -> Graph {
     empty_graph_with_cap(major, minor, 16)
 }
 
-priv fn import_graph(data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo], version: Version) -> Graph fails { Error } {
-    let objects = object_ids(data, mut doc) catch { e => fail failure(e, .None) }
-    let est = std.num.min<u64>(std.num.max<u64>(objects.len() * 24, 128), pdf.MAX_XREF_SIZE)
+priv fn import_graph(
+    data: [u8], mut cache: DocCache, index: [pdf.PageInfo], version: Version,
+) -> Graph fails { Error } {
+    let check_off_tree = !cache.off_tree_checked
+    let objects = if check_off_tree { object_ids(data, mut cache.doc) catch { e => fail failure(e, .None) } } else { [] }
+    let est = if check_off_tree {
+        std.num.min<u64>(std.num.max<u64>(objects.len() * 24, 128), pdf.MAX_XREF_SIZE)
+    } else {
+        std.num.min<u64>(std.num.max<u64>(index.len() * 32, 128), pdf.MAX_XREF_SIZE)
+    }
     let graph = empty_graph_with_cap(version.major, version.minor, est)
     graph.leaves = Vec.with_capacity(index.len())
     let state = Import { graph: move graph, ids: Map.with_capacity(est), remaining: pdf.MAX_FILE_SIZE }
-    let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
-    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
-    let r = import_node(data, mut doc, mut state, root, 0)?
+    let .Some((num, _)) = cache.doc.root_ref else { fail invalid("missing catalog") }
+    let root = pdf.get_obj(data, mut cache.doc, num) catch { e => fail failure(e, .None) }
+    let r = import_node(data, mut cache.doc, mut state, root, 0)?
     state.graph.root = r
     state.graph.indirect[r] = 1
-    let info = info_object(data, mut doc) catch { e => fail failure(e, .None) }
+    let info = info_object(data, mut cache.doc) catch { e => fail failure(e, .None) }
     if info is .Some(id) {
-        let m = import_node(data, mut doc, mut state, id, 0)?
+        let m = import_node(data, mut cache.doc, mut state, id, 0)?
         if m != 0 { state.graph.indirect[m] = 1 }
         state.graph.info = m
     }
     while state.pending.try_pop() is .Some((id, n)) {
-        let value = import_value(data, mut doc, mut state, id, 0)?
+        let value = import_value(data, mut cache.doc, mut state, id, 0)?
         state.graph.nodes[n] = move value
     }
     for p in index {
-        let id = pdf.get_obj(data, mut doc, p.obj_num) catch { e => fail failure(e, .None) }
+        let id = pdf.get_obj(data, mut cache.doc, p.obj_num) catch { e => fail failure(e, .None) }
         let .Some(leaf) = state.ids.get_cloned(id) else { fail invalid("unreachable page") }
         state.graph.leaves.push(leaf)
     }
     // Signatures may also occur in objects outside the current catalog.
-    let sig_seen: Set<pdf.ObjId> = Set.new()
-    for id in objects {
-        if !state.ids.contains(id) {
-            scan_off_tree_signatures(data, mut doc, state.ids, id, mut sig_seen, 0)?
+    if check_off_tree {
+        let sig_seen: Set<pdf.ObjId> = Set.new()
+        for id in objects {
+            if !state.ids.contains(id) {
+                scan_off_tree_signatures(data, mut cache.doc, state.ids, id, mut sig_seen, 0)?
+            }
         }
+        cache.off_tree_checked = true
     }
     let backing = std.bytes.Bytes.with_capacity(data.len())
     backing.push_bytes(data)
-    state.graph.backing = move backing
+    state.graph.backings.push(move backing)
     move state.graph
 }
 
@@ -378,8 +388,8 @@ priv fn editable(source: Document) -> Graph fails { Error } {
     let data = source.bytes()
     let index = source.index.view_of()
     let version = source.version()
-    let result = source.cache.with(|mut doc: pdf.Doc| -> Result<Graph, Error> {
-        try import_graph(data, mut doc, index, version)
+    let result = source.cache.with(|mut cache: DocCache| -> Result<Graph, Error> {
+        try import_graph(data, mut cache, index, version)
     })
     match move result {
         .Ok(g) => move g,

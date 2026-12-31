@@ -95,7 +95,7 @@ test "identity and rejected mutations keep bytes and the input usable" {
 }
 
 priv fn cache_mark(doc: Document) -> pdf.ArenaMark {
-    doc.cache.with(|mut reader: pdf.Doc| -> pdf.ArenaMark { pdf.arena_mark(reader.arena) })
+    doc.cache.with(|mut cache: DocCache| -> pdf.ArenaMark { pdf.arena_mark(cache.doc.arena) })
 }
 
 test "finish keeps the same warm page cache as a fresh read" {
@@ -332,13 +332,13 @@ test "the trace budget includes repeated marker names" {
     defer doc.close()
     let g = editable(doc)?
     let content = lookup(g, g.leaves[0], "Contents")
+    let caches = empty_caches()
     let trace = Trace {
-        frames: [], chains: [], path: [], rows: [], targets: [], dict_cache: std.BTreeMap.new(),
-        inf_scratch: std.compress.deflate.InflateScratch.new(),
+        frames: [], chains: [], path: [], rows: [], targets: [],
         remaining: commands.len() + 7, visits: 100,
     }
     let span = Span { start: 0, end: 0 }
-    assert (try walk_stream(g, mut trace, content, 0, std.u64.MAX, "", span, "")) is .Err(.Limit { .. })
+    assert (try walk_stream(g, mut caches, mut trace, content, 0, std.u64.MAX, "", span, "", false)) is .Err(.Limit { .. })
     assert trace.rows.len() == 1
 }
 
@@ -1558,4 +1558,169 @@ test "layer transforms retain tiny signed offsets" {
     let layer = Layer { form: Form { owner: 1, node: 1 }, transform: Matrix { e: 1e-19, f: -1e-19 } }
     draw_layer(mut out, layer, "T")?
     assert std.bytes.find(out.view_of(), 0, out.len(), "0.0000000000000000001 -0.0000000000000000001 cm") < out.len()
+}
+
+test "cross-page shared Form edits deduplicate and honor StructParent" {
+    let form_plain = "/Figure /P0 BDC q 1 w 0 G 0 g /GS0 gs 0 0 m 10 10 l S Q EMC"
+    let page_cmd = "/Figure /R0 BDC /F0 Do EMC"
+    let bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 5 0 R >> /Properties << /R0 << >> >> >> /Contents 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 5 0 R >> /Properties << /R0 << >> >> >> /Contents 6 0 R >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /GS0 7 0 R >> /Properties << /P0 << >> >> >> /Length ${form_plain.len()} >>\nstream\n$form_plain\nendstream",
+        "<< /Length ${page_cmd.len()} >>\nstream\n$page_cmd\nendstream",
+        "<< /Type /ExtGState /CA 1 /ca 1 >>",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let compiled = Paint.compile(PaintOperands {
+        width: "2", stroke: ["1", "0", "0"], fill: ["0"], stroke_alpha: "0.5", fill_alpha: "1",
+    }, "S")?
+    for i in 0..2i64 {
+        let page = pages.get(i)?
+        let content = page.content()?
+        let iso = page.isolated(content.marks[1])?
+        let direct = iso.paint(PaintOperands {
+            width: "2", stroke: ["1", "0", "0"], fill: ["0"], stroke_alpha: "0.5", fill_alpha: "1",
+        }, "S")?
+        let via_compiled = iso.paint_compiled(compiled)
+        assert direct.command == via_compiled.command
+        let report = page.apply_report([move via_compiled])?
+        assert !report.renamed_forms
+    }
+    let out = draft.finish()?
+    defer out.close()
+    let out_bytes = out.bytes()
+    // Exactly one edited Form stream should exist in the output PDF.
+    let needle = "2 w 1 0 0 RG 0 g"
+    let first = std.bytes.find(out_bytes, 0, out_bytes.len(), needle)
+    assert first < out_bytes.len()
+    let p1_form = 0u64
+    let p2_form = 0u64
+    let g = editable(out)?
+    for i in 0..2 {
+        let res = inherited(g, g.leaves[i], "Resources")?
+        let xobjs = lookup(g, res, "XObject")
+        let fid = lookup(g, xobjs, "F0")
+        if i == 0 { p1_form = fid } else { p2_form = fid }
+    }
+    assert p1_form != 0 && p1_form == p2_form
+
+    // StructParent prevents cross-page Form deduplication.
+    let tagged_bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 5 0 R >> /Properties << /R0 << >> >> >> /Contents 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 5 0 R >> /Properties << /R0 << >> >> >> /Contents 6 0 R >>",
+        "<< /Type /XObject /Subtype /Form /StructParent 0 /BBox [0 0 100 100] /Resources << /ExtGState << /GS0 7 0 R >> /Properties << /P0 << >> >> >> /Length ${form_plain.len()} >>\nstream\n$form_plain\nendstream",
+        "<< /Length ${page_cmd.len()} >>\nstream\n$page_cmd\nendstream",
+        "<< /Type /ExtGState /CA 1 /ca 1 >>",
+    ])
+    let tdoc = open(move tagged_bytes)?
+    defer tdoc.close()
+    let tdraft = tdoc.draft()?
+    let tpages = tdraft.pages()
+    for i in 0..2i64 {
+        let tp = tpages.get(i)?
+        let tc = tp.content()?
+        let ti = tp.isolated(tc.marks[1])?
+        let _ = tp.apply_report([ti.paint_compiled(compiled)])?
+    }
+    let tout = tdraft.finish()?
+    defer tout.close()
+    let tg = editable(tout)?
+    let tf1 = lookup(tg, lookup(tg, inherited(tg, tg.leaves[0], "Resources")?, "XObject"), "F0")
+    let tf2 = lookup(tg, lookup(tg, inherited(tg, tg.leaves[1], "Resources")?, "XObject"), "F0")
+    assert tf1 != 0 && tf2 != 0 && tf1 != tf2
+}
+
+test "Document.labels matches Draft.labels" {
+    let bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >> 2 << /P (A-) /S /D /St 5 >>] >> >>",
+        "<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let doc_labels = doc.labels(4096, 64)?
+    let draft = doc.draft()?
+    let draft_labels = draft.labels(4096, 64)?
+    assert doc_labels == draft_labels
+    assert doc_labels == [.Some("i"), .Some("ii"), .Some("A-5"), .Some("A-6")]
+}
+
+test "cached Form traversal preserves call chains, markers, and budget" {
+    let inner = "2 0 0 2 0 0 cm 0 0 10 10 re S"
+    let outer = "/Sub Do"
+    let page_cmd = "/Figure /M1 BDC /Outer Do EMC /Figure /M2 BDC /Outer Do EMC"
+    let bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Outer 5 0 R >> /Properties << /M1 << >> /M2 << >> >> >> /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Outer 5 0 R >> /Properties << /M1 << >> /M2 << >> >> >> /Contents 7 0 R >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Sub 6 0 R >> >> /Length ${outer.len()} >>\nstream\n$outer\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length ${inner.len()} >>\nstream\n$inner\nendstream",
+        "<< /Length ${page_cmd.len()} >>\nstream\n$page_cmd\nendstream",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let p0 = pages.get(0)?
+    let c0 = p0.content()?
+    let p1 = pages.get(1)?
+    let c1 = p1.content()?
+    assert c0.bytes == c1.bytes
+    assert c0.paths.len() == 2 && c1.paths.len() == 2
+    assert c0.marks.len() == c1.marks.len()
+    assert c0.frames.len() == c1.frames.len()
+    let p0_first = c0.paths.get(0)?
+    let p0_second = c0.paths.get(1)?
+    let p1_first = c1.paths.get(0)?
+    let p1_second = c1.paths.get(1)?
+    assert p0_first.calls == p1_first.calls
+    assert p0_second.calls == p1_second.calls
+    assert p0_first.calls.len() == 2
+    assert p0_first.calls[0].resource == "Outer" && p0_first.calls[0].marker == "M1"
+    assert p0_first.calls[1].resource == "Sub" && p0_first.calls[1].marker == "M1"
+    assert p0_second.calls[0].resource == "Outer" && p0_second.calls[0].marker == "M2"
+    assert p0_second.calls[1].resource == "Sub" && p0_second.calls[1].marker == "M2"
+}
+
+test "apply_report propagates renamed_forms across cached shared outer Forms" {
+    let inner = "/Figure /P0 BDC q 1 w 0 G 0 g /GS0 gs 0 0 m 10 10 l S Q EMC"
+    let outer = "/In Do /In Do"
+    let page_cmd = "/Outer Do"
+    let bytes = fixture([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Outer 5 0 R >> >> /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Outer 5 0 R >> >> /Contents 7 0 R >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /In 6 0 R >> >> /Length ${outer.len()} >>\nstream\n$outer\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /GS0 8 0 R >> /Properties << /P0 << >> >> >> /Length ${inner.len()} >>\nstream\n$inner\nendstream",
+        "<< /Length ${page_cmd.len()} >>\nstream\n$page_cmd\nendstream",
+        "<< /Type /ExtGState /CA 1 /ca 1 >>",
+    ])
+    let doc = open(move bytes)?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let red = Paint.compile(PaintOperands {
+        width: "1", stroke: ["1", "0", "0"], fill: ["0"], stroke_alpha: "1", fill_alpha: "1",
+    }, "S")?
+    for i in 0..2i64 {
+        let page = pages.get(i)?
+        let content = page.content()?
+        let iso = page.isolated(content.marks[0])?
+        let report = page.apply_report([iso.paint_compiled(red)])?
+        assert report.renamed_forms
+    }
+    let out = draft.finish()?
+    defer out.close()
 }

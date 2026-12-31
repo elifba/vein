@@ -1,5 +1,10 @@
 namespace x.pdf
 
+priv struct DocCache {
+    priv doc: pdf.Doc,
+    priv off_tree_checked: bool = false,
+}
+
 /// An immutable input. Consume it with close or into_bytes.
 pub linear struct Document {
     /// Visits to form fields while creating this document, including page selection.
@@ -7,7 +12,7 @@ pub linear struct Document {
     priv source: std.bytes.Bytes,
     priv version: Version,
     priv index: Vec<pdf.PageInfo>,
-    priv cache: Mutex<pdf.Doc>,
+    priv cache: Mutex<DocCache>,
 }
 
 /// A page number in an error is the resolved, zero-based position.
@@ -38,7 +43,10 @@ pub fn open(move bytes: std.bytes.Bytes, max_field_visits: u64 = MAX_FIELD_VISIT
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
     let field_visits = check_signatures(data, mut doc, root, std.num.min<u64>(MAX_FIELD_VISITS, max_field_visits))?
     let version = effective_version(data, mut doc, root)?
-    Document { field_visits, source: move bytes, version, index: move index, cache: Mutex.new(move doc) }
+    Document {
+        field_visits, source: move bytes, version, index: move index,
+        cache: Mutex.new(DocCache { doc: move doc }),
+    }
 }
 
 priv fn at_page(e: Error, page: i64) -> Error {

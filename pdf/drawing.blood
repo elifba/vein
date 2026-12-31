@@ -81,11 +81,12 @@ pub fn Draft.add_form(mut draft: Draft, move drawing: Drawing) -> Form fails { E
     let Drawing { bounds, commands } = move drawing
     if commands.len() > pdf.MAX_STREAM_DECODE { fail limit("drawing bytes") }
     let trace = empty_trace()
-    walk_bytes(draft.work[0].graph, mut trace, 0, 0, std.u64.MAX, "", NO_SPAN, "", commands.into_vec(), true)?
+    let caches = empty_caches()
+    walk_bytes(draft.work[0].graph, mut caches, mut trace, 0, 0, std.u64.MAX, "", NO_SPAN, "", false, commands.into_vec(), true)?
     let content = std.mem.take(mut trace.frames[0].bytes)
     let resources = add(mut draft.work[0].graph, .Dict([]))
     let dict = form_dictionary(mut draft.work[0].graph, bounds, resources)?
-    let node = stream(mut draft.work[0].graph, dict, move content)?
+    let node = stream_with(mut draft.work[0].graph, dict, move content, mut caches.comp_scratch, mut caches.comp_buf)?
     Form { owner: draft.work[0].id, node }
 }
 

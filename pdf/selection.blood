@@ -209,10 +209,11 @@ priv fn arrange(
         put(mut g, tree, "Count", count)?
         put(mut g, tree, "Kids", kids)?
     } else if all_detached {
+        let cleared: Set<u64> = Set.new()
         for page in pages {
             let parent = lookup(g, page, "Parent")
             for _ in 0..pdf.MAX_DEPTH {
-                if parent == 0 { break }
+                if parent == 0 || !cleared.insert(parent) { break }
                 clear_inherited(mut g, parent)?
                 parent = lookup(g, parent, "Parent")
             }
@@ -223,12 +224,21 @@ priv fn arrange(
 priv fn checked(move data: std.bytes.Bytes, count: u64, remaining: u64) -> Document fails { Error } {
     let result = open(move data, remaining)?
     errdefer result.close()
-    let pages = result.pages()
-    if pages.len() != count { fail invalid("unexpected output page count") }
-    for i in 0..count { let _ = pages.get(i.to_i64())? }
+    if result.index.len() != count { fail invalid("unexpected output page count") }
+    let bytes = result.bytes()
+    let index = result.index.view_of()
+    let check = result.cache.with(|mut cache: DocCache| -> Result<(), Error> {
+        for i in 0..count {
+            let info = index[i]
+            if (try read_page(bytes, mut cache.doc, info, i.to_i64())) is .Err(e) {
+                return .Err(failure(e, .Some(i.to_i64())))
+            }
+        }
+        .Ok(())
+    })
+    if move check is .Err(e) { fail move e }
 
     // Blood 0.0.28 check_doc clears the object cache and retains validation objects in the arena.
-    let bytes = result.bytes()
     let probe = pdf.parse_doc(bytes) catch { e => fail failure(e, .None) }
     let _ = pdf.check_doc(bytes, mut probe) catch { e => fail failure(e, .None) }
     result
@@ -240,7 +250,7 @@ pub fn Draft.finish(move draft: Draft, max_field_visits: u64 = MAX_FIELD_VISITS)
     let n = draft.work[0].graph.leaves.len()
     let identity = unchanged(draft.work[0], n)
     if identity {
-        let original = std.mem.replace(mut draft.work[0].graph.backing, std.bytes.Bytes.new())
+        let original = std.mem.replace(mut draft.work[0].graph.backings[0], std.bytes.Bytes.new())
         return checked(move original, count, max_field_visits)?
     }
     let reorder = draft.work[0].composed || !same_order(draft.work[0], n)

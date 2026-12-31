@@ -44,6 +44,11 @@ priv fn path_at(paths: Paths, n: u64) -> Path {
     }
 }
 
+pub fn Paths.operator_bytes(paths: Paths, index: u64) -> [u8] from { paths } fails { Error } {
+    if index >= paths.rows.len() { fail request("missing path") }
+    paths.rows[index].operator
+}
+
 pub fn Paths.len(paths: Paths) -> u64 { paths.rows.len() }
 pub fn Paths.get(paths: Paths, index: i64) -> Path fails { Error } {
     let n = position(index, paths.len())?
@@ -87,14 +92,137 @@ priv struct Frame {
     priv name: str,
     priv call: Span,
     priv bytes: Vec<u8>,
-    priv counts: std.BTreeMap<str, u64>,
+    priv pool_id: Option<u64> = .None,
+    priv counts: Map<str, u64>,
     priv lends_resources: bool = false,
-    priv states: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+    priv states: Map<u64, u64> = Map.new(),
+}
+
+priv fn frame_bytes(pool: [Vec<u8>], frame: Frame) -> [u8] from { pool, frame } {
+    if frame.pool_id is .Some(pid) { pool[pid].view_of() } else { frame.bytes.view_of() }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct FormCacheKey {
+    priv stream: u64,
+    priv resources: u64,
+    priv flags: u8,
+    priv optional: bool,
+    priv outer_nonempty: bool,
+    priv inspect: bool,
+}
+
+priv struct CachedStep {
+    priv resource: str,
+    priv occurrence: u64,
+    priv marker: str,
+    priv from_outer: bool,
+}
+
+priv struct CachedFrame {
+    priv stream: u64,
+    priv resources: u64,
+    priv rel_parent: u64,
+    priv name: str,
+    priv call: Span,
+    priv pool_id: u64,
+    priv counts: Map<str, u64>,
+    priv lends_resources: bool,
+    priv states: Map<u64, u64>,
+    priv local_matrix: Matrix,
+    priv rel_steps: Vec<CachedStep>,
+}
+
+priv struct CachedMark {
+    priv tag: str,
+    priv property: str,
+    priv empty_properties: bool,
+    priv local_graphics: Graphics,
+    priv optional: bool,
+    priv balanced: bool,
+    priv frame: u64,
+    priv next: u64,
+    priv first_frame: u64,
+    priv end_frame: u64,
+    priv first_path: u64,
+    priv end_path: u64,
+    priv depth: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv struct CachedTarget {
+    priv shape: Shape,
+    priv state: u64,
+    priv operator_start: u64,
+    priv frame: u64,
+    priv start: u64,
+    priv end: u64,
+    priv stroke: Span,
+    priv fill: Span,
+    priv width: Span,
+    priv clipped: bool,
+}
+
+priv struct CachedRow {
+    priv frame: u64,
+    priv marker: str,
+    priv from_outer: bool,
+    priv operator: str,
+    priv rel_ordinal: u64,
+}
+
+priv struct CachedForm {
+    priv frames: Vec<CachedFrame>,
+    priv calls: Vec<FormCall>,
+    priv marks: Vec<CachedMark>,
+    priv targets: Vec<CachedTarget>,
+    priv rows: Vec<CachedRow>,
+    priv matrices: Vec<Matrix>,
+    priv descendant_streams: Vec<u64>,
+    priv max_rel_depth: u64,
+    priv max_stream_len: u64,
+    priv decoded_total: u64,
+    priv visits_used: u64,
+    priv fixed_name_bytes: u64,
+    priv outer_marker_refs: u64,
+    priv multi_matrix: bool,
+}
+
+priv const FORM_CACHE_MAX_ENTRIES: u64 = 2048
+priv const FORM_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn is_identity_matrix(m: Matrix) -> bool {
+    m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0
+}
+
+priv fn graphics_flags(g: Graphics) -> u8 {
+    let f = 0u8
+    if g.normal_blend { f |= 1 }
+    if g.masked { f |= 2 }
+    if g.stroke_overprint { f |= 4 }
+    if g.fill_overprint { f |= 8 }
+    if g.alpha_is_shape { f |= 16 }
+    if g.isolated_groups { f |= 32 }
+    if g.default_colors { f |= 64 }
+    f
 }
 
 priv struct Trace {
     priv inspect: bool = false,
     priv capture: bool = false,
+    priv recording: bool = false,
+    priv outer_nonempty: bool = false,
+    priv matrix_ops: u64 = 0,
+    priv max_matrix_ops: u64 = 0,
+    priv max_rel_depth: u64 = 0,
+    priv max_stream_len: u64 = 0,
+    priv decoded_total: u64 = 0,
+    priv fixed_name_bytes: u64 = 0,
+    priv outer_marker_refs: u64 = 0,
+    priv step_from_outer: Vec<bool> = [],
+    priv frame_rel_steps: Vec<Vec<CachedStep>> = [],
+    priv row_from_outer: Vec<bool> = [],
     priv ink: Ink = Ink {},
     priv samples: Vec<Ink> = [],
     priv graphics: Graphics = Graphics {},
@@ -108,14 +236,12 @@ priv struct Trace {
     priv path: Vec<Invocation>,
     priv rows: Vec<PathRow>,
     priv targets: Vec<Target>,
-    priv dict_cache: std.BTreeMap<u64, Vec<u64>>,
-    priv inf_scratch: std.compress.deflate.InflateScratch,
     priv remaining: u64,
     priv limits: ContentLimits = ContentLimits {},
     priv visits: u64,
 }
 
-priv fn indexed_lookup(g: Graph, mut cache: std.BTreeMap<u64, Vec<u64>>, dict_id: u64, key: str) -> u64 {
+priv fn indexed_lookup(g: Graph, mut cache: Map<u64, Vec<u64>>, dict_id: u64, key: str) -> u64 {
     if dict_id == 0 { return 0 }
     let d = dictionary(g, dict_id)
     let .Dict(entries) = g.nodes[d] else { return 0 }
@@ -152,12 +278,291 @@ priv fn charge_names(mut trace: Trace, size: u64) fails { Error } {
     trace.remaining -= size
 }
 
-priv fn invoke(g: Graph, mut trace: Trace, frame: u64, move key: str, token: Span, marker: str) fails { Error } {
+priv fn try_replay_cached(
+    mut trace: Trace, cached: view CachedForm, frame: u64, key: str, token: Span, marker: str,
+    own_zero: bool,
+) -> Option<bool> fails { Error } {
+    if cached.multi_matrix && !is_identity_matrix(trace.graphics.matrix) { return .None }
+    // Verify none of the cached Form's streams appear in the active ancestor stack.
+    let ancestor = frame
+    loop {
+        let aid = trace.frames[ancestor].stream
+        for sid in cached.descendant_streams {
+            if aid == sid { return .None }
+        }
+        if trace.frames[ancestor].parent == std.u64.MAX { break }
+        ancestor = trace.frames[ancestor].parent
+    }
+    let caller_depth = trace.path.len()
+    let entry_depth = caller_depth + 1
+    if entry_depth + cached.max_rel_depth > pdf.MAX_DEPTH { return .None }
+    if trace.frames.len() + cached.frames.len() > trace.limits.frames { return .None }
+    if cached.max_stream_len > trace.limits.stream { return .None }
+    if trace.rows.len() + cached.rows.len() > 500_000 { return .None }
+    if trace.marks.len() + cached.marks.len() > 500_000 { return .None }
+    let caller_names = 0u64
+    for inv in trace.path { caller_names = std.u64.saturating_add(caller_names, std.u64.saturating_add(inv.resource.len(), inv.marker.len())) }
+    let outer_len = marker.len()
+    let entry_names = std.u64.saturating_add(caller_names, std.u64.saturating_add(key.len(), outer_len))
+    let invoke_charge = std.u64.saturating_add(key.len(), std.u64.saturating_mul(outer_len, 2))
+    let extra_names = std.u64.saturating_add(
+        std.u64.saturating_mul(cached.rows.len(), entry_names),
+        std.u64.saturating_mul(cached.outer_marker_refs, outer_len),
+    )
+    let replay_bytes = std.u64.saturating_add(
+        invoke_charge,
+        std.u64.saturating_add(cached.decoded_total, std.u64.saturating_add(cached.fixed_name_bytes, extra_names)),
+    )
+    let replay_visits = std.u64.saturating_add(
+        cached.visits_used,
+        std.u64.saturating_mul(cached.rows.len(), entry_depth),
+    )
+    if replay_bytes > trace.remaining || replay_visits > trace.visits { return .None }
+
+    // Pre-compute composed matrices before mutating trace in case of overflow.
+    let entry_m = trace.graphics.matrix
+    let identity_entry = is_identity_matrix(entry_m)
+    let frame_matrices: Vec<Matrix> = Vec.with_capacity(cached.frames.len())
+    let mark_matrices: Vec<Matrix> = Vec.with_capacity(cached.marks.len())
+    let path_matrices: Vec<Matrix> = Vec.with_capacity(cached.matrices.len())
+    if trace.inspect {
+        for cf in cached.frames {
+            frame_matrices.push(if identity_entry { cf.local_matrix } else { concat_matrix(entry_m, cf.local_matrix)? })
+        }
+        for cm in cached.marks {
+            mark_matrices.push(if identity_entry { cm.local_graphics.matrix } else { concat_matrix(entry_m, cm.local_graphics.matrix)? })
+        }
+        for lm in cached.matrices {
+            path_matrices.push(if identity_entry { lm } else { concat_matrix(entry_m, lm)? })
+        }
+    }
+
+    let frame_base = trace.frames.len()
+    let mark_base = trace.marks.len()
+    let target_base = trace.targets.len()
+
+    trace.remaining -= replay_bytes
+    trace.visits -= replay_visits
+    if own_zero { trace.frames[frame].lends_resources = true }
+    let count = trace.frames[frame].counts.get_cloned(key) ?? 0
+    trace.frames[frame].counts.insert(key.clone(), count + 1)
+
+    if trace.inspect {
+        trace.calls.push(FormCall { parent: frame, resource: key.clone(), inherited: own_zero })
+        for cc in cached.calls {
+            trace.calls.push(FormCall {
+                parent: frame_base + cc.parent, resource: cc.resource.clone(), inherited: cc.inherited,
+            })
+        }
+    }
+
+    let entry_inv = Invocation { resource: key.clone(), occurrence: count, marker: marker.clone() }
+    for fi in 0..cached.frames.len() {
+        let cf = cached.frames[fi]
+        let f_matrix = if trace.inspect { frame_matrices[fi] } else { Matrix {} }
+        let f_parent = if fi == 0 { frame } else { frame_base + cf.rel_parent }
+        let f_name = if fi == 0 { key.clone() } else { cf.name.clone() }
+        let f_call = if fi == 0 { token } else { cf.call }
+        trace.frames.push(Frame {
+            matrix: f_matrix,
+            stream: cf.stream,
+            resources: cf.resources,
+            parent: f_parent,
+            name: move f_name,
+            call: f_call,
+            bytes: [],
+            pool_id: .Some(cf.pool_id),
+            counts: cf.counts.clone(),
+            lends_resources: cf.lends_resources,
+            states: cf.states.clone(),
+        })
+        let chain = Vec.with_capacity(entry_depth + cf.rel_steps.len())
+        for inv in trace.path { chain.push(inv.clone()) }
+        chain.push(entry_inv.clone())
+        if fi > 0 || cf.rel_steps.len() > 0 {
+            for st in cf.rel_steps {
+                let m = if st.from_outer { marker.clone() } else { st.marker.clone() }
+                chain.push(Invocation { resource: st.resource.clone(), occurrence: st.occurrence, marker: move m })
+            }
+        }
+        trace.chains.push(move chain)
+    }
+
+    for mi in 0..cached.marks.len() {
+        let cm = cached.marks[mi]
+        let g = cm.local_graphics
+        g.matrix = mark_matrices[mi]
+        trace.marks.push(Mark {
+            tag: cm.tag.clone(), property: cm.property.clone(), empty_properties: cm.empty_properties,
+            graphics: g, optional: cm.optional, balanced: cm.balanced,
+            frame: frame_base + cm.frame, next: mark_base + cm.next,
+            first_frame: frame_base + cm.first_frame, end_frame: frame_base + cm.end_frame,
+            first_path: target_base + cm.first_path, end_path: target_base + cm.end_path,
+            depth: cm.depth, start: cm.start, end: cm.end,
+        })
+    }
+
+    for ct in cached.targets {
+        trace.targets.push(Target {
+            shape: ct.shape, state: ct.state, operator_start: ct.operator_start,
+            frame: frame_base + ct.frame, start: ct.start, end: ct.end,
+            stroke: ct.stroke, fill: ct.fill, width: ct.width, clipped: ct.clipped,
+        })
+    }
+
+    for cr in cached.rows {
+        let rm = if cr.from_outer { marker.clone() } else { cr.marker.clone() }
+        trace.rows.push(PathRow {
+            frame: frame_base + cr.frame, marker: move rm, operator: cr.operator.clone(),
+            ordinal: target_base + cr.rel_ordinal,
+        })
+    }
+
+    if trace.inspect {
+        for pm in path_matrices { trace.matrices.push(pm) }
+    }
+    .Some(true)
+}
+
+priv fn concat_matrix(m: Matrix, b: Matrix) -> Matrix fails { Error } {
+    let r = Matrix {
+        a: m.a * b.a + m.c * b.b, b: m.b * b.a + m.d * b.b,
+        c: m.a * b.c + m.c * b.d, d: m.b * b.c + m.d * b.d,
+        e: m.a * b.e + m.c * b.f + m.e, f: m.b * b.e + m.d * b.f + m.f,
+    }
+    for value in [r.a, r.b, r.c, r.d, r.e, r.f] {
+        if !value.is_finite() { fail invalid("matrix overflow") }
+    }
+    r
+}
+
+priv fn record_form_cache(
+    g: Graph, mut caches: WorkCaches, cache_key: FormCacheKey, target: u64, child: u64,
+    max_remaining: u64, max_visits: u64, limits: ContentLimits,
+) -> bool {
+    let mini = empty_trace()
+    mini.inspect = cache_key.inspect
+    mini.recording = true
+    mini.outer_nonempty = cache_key.outer_nonempty
+    mini.limits = limits
+    mini.remaining = max_remaining
+    mini.visits = max_visits
+    mini.optional = if cache_key.optional { 1 } else { 0 }
+    mini.graphics = Graphics {
+        matrix: Matrix {},
+        normal_blend: (cache_key.flags & 1) != 0,
+        masked: (cache_key.flags & 2) != 0,
+        stroke_overprint: (cache_key.flags & 4) != 0,
+        fill_overprint: (cache_key.flags & 8) != 0,
+        alpha_is_shape: (cache_key.flags & 16) != 0,
+        isolated_groups: (cache_key.flags & 32) != 0,
+        default_colors: (cache_key.flags & 64) != 0,
+    }
+    if mini.inspect {
+        if lookup(g, target, "OC") != 0 { mini.optional += 1 }
+        let had_matrix = (try enter_owner(g, target, child, mut mini.graphics, true))
+        match move had_matrix {
+            .Ok(has_m) => { if has_m { mini.matrix_ops = 1; mini.max_matrix_ops = 1 } },
+            .Err(_) => return false,
+        }
+    }
+    let walked = try walk_stream(g, mut caches, mut mini, target, child, std.u64.MAX, "", NO_SPAN, "", cache_key.outer_nonempty)
+    if walked is .Err(_) { return false }
+    let added_bytes = 0u64
+    for f in mini.frames { added_bytes += f.bytes.len() }
+    if caches.pool_bytes + added_bytes > FORM_CACHE_MAX_BYTES { return false }
+
+    let desc: Vec<u64> = []
+    let seen_desc: Set<u64> = Set.new()
+    let cframes: Vec<CachedFrame> = Vec.with_capacity(mini.frames.len())
+    for fi in 0..mini.frames.len() {
+        let stream_id = mini.frames[fi].stream
+        let resources = mini.frames[fi].resources
+        let parent = mini.frames[fi].parent
+        let name = mini.frames[fi].name.clone()
+        let call = mini.frames[fi].call
+        let counts = mini.frames[fi].counts.clone()
+        let lends_resources = mini.frames[fi].lends_resources
+        let states = mini.frames[fi].states.clone()
+        let local_matrix = mini.frames[fi].matrix
+        if seen_desc.insert(stream_id) { desc.push(stream_id) }
+        let pool_id = caches.decoded_pool.len()
+        let fbytes = std.mem.take(mut mini.frames[fi].bytes)
+        caches.pool_bytes += fbytes.len()
+        caches.decoded_pool.push(move fbytes)
+        let steps = if fi < mini.frame_rel_steps.len() {
+            std.mem.take(mut mini.frame_rel_steps[fi])
+        } else { [] }
+        cframes.push(CachedFrame {
+            stream: stream_id, resources,
+            rel_parent: if fi == 0 { std.u64.MAX } else { parent },
+            name: move name, call, pool_id,
+            counts: move counts, lends_resources,
+            states: move states, local_matrix, rel_steps: move steps,
+        })
+    }
+
+    let cmarks: Vec<CachedMark> = Vec.with_capacity(mini.marks.len())
+    for m in mini.marks {
+        cmarks.push(CachedMark {
+            tag: m.tag.clone(), property: m.property.clone(), empty_properties: m.empty_properties,
+            local_graphics: m.graphics, optional: m.optional, balanced: m.balanced,
+            frame: m.frame, next: m.next, first_frame: m.first_frame, end_frame: m.end_frame,
+            first_path: m.first_path, end_path: m.end_path, depth: m.depth, start: m.start, end: m.end,
+        })
+    }
+
+    let ctargets: Vec<CachedTarget> = Vec.with_capacity(mini.targets.len())
+    for t in mini.targets {
+        ctargets.push(CachedTarget {
+            shape: t.shape, state: t.state, operator_start: t.operator_start,
+            frame: t.frame, start: t.start, end: t.end,
+            stroke: t.stroke, fill: t.fill, width: t.width, clipped: t.clipped,
+        })
+    }
+
+    let crows: Vec<CachedRow> = Vec.with_capacity(mini.rows.len())
+    for ri in 0..mini.rows.len() {
+        let r = mini.rows[ri]
+        let from_outer = if ri < mini.row_from_outer.len() { mini.row_from_outer[ri] } else { false }
+        crows.push(CachedRow {
+            frame: r.frame, marker: if from_outer { "" } else { r.marker.clone() },
+            from_outer, operator: r.operator.clone(), rel_ordinal: r.ordinal,
+        })
+    }
+
+    let decoded_total = mini.decoded_total
+    let fixed_name_bytes = (max_remaining - mini.remaining) - decoded_total
+    let visits_used = max_visits - mini.visits
+    let entry = CachedForm {
+        frames: move cframes,
+        calls: std.mem.take(mut mini.calls),
+        marks: move cmarks,
+        targets: move ctargets,
+        rows: move crows,
+        matrices: std.mem.take(mut mini.matrices),
+        descendant_streams: move desc,
+        max_rel_depth: mini.max_rel_depth,
+        max_stream_len: mini.max_stream_len,
+        decoded_total,
+        visits_used,
+        fixed_name_bytes,
+        outer_marker_refs: mini.outer_marker_refs,
+        multi_matrix: mini.max_matrix_ops > 1,
+    }
+    caches.form_cache.insert(cache_key, move entry)
+    true
+}
+
+priv fn invoke(
+    g: Graph, mut caches: WorkCaches, mut trace: Trace, frame: u64, move key: str, token: Span,
+    marker: str, marker_from_outer: bool,
+) fails { Error } {
     let resources = trace.frames[frame].resources
-    let xobjs = indexed_lookup(g, mut trace.dict_cache, resources, "XObject")
-    let target = indexed_lookup(g, mut trace.dict_cache, xobjs, key)
+    let xobjs = indexed_lookup(g, mut caches.dict_cache, resources, "XObject")
+    let target = indexed_lookup(g, mut caches.dict_cache, xobjs, key)
     if target == 0 { fail invalid("missing XObject") }
-    if !named(g, indexed_lookup(g, mut trace.dict_cache, target, "Subtype"), "Form") {
+    if !named(g, indexed_lookup(g, mut caches.dict_cache, target, "Subtype"), "Form") {
         if trace.capture && trace.active.len() > 0 { fail unsupported("image in vector artwork") }
         return
     }
@@ -167,29 +572,67 @@ priv fn invoke(g: Graph, mut trace: Trace, frame: u64, move key: str, token: Spa
         if trace.frames[ancestor].parent == std.u64.MAX { break }
         ancestor = trace.frames[ancestor].parent
     }
-    let own = indexed_lookup(g, mut trace.dict_cache, target, "Resources")
+    let own = indexed_lookup(g, mut caches.dict_cache, target, "Resources")
     if own == 0 { trace.frames[frame].lends_resources = true }
     let child = if own == 0 { resources } else { own }
+
+    // Try cross-page Form cache when not capturing and not already recording a subtree.
+    if !trace.capture && !trace.recording {
+        let cache_key = FormCacheKey {
+            stream: target, resources: child, flags: graphics_flags(trace.graphics),
+            optional: trace.optional > 0, outer_nonempty: marker.len() > 0, inspect: trace.inspect,
+        }
+        if caches.form_cache.get_view(cache_key) is .Some(cached) {
+            if try_replay_cached(mut trace, cached, frame, key, token, marker, own == 0)? is .Some(_) {
+                return
+            }
+        } else if caches.form_cache.len() < FORM_CACHE_MAX_ENTRIES && caches.pool_bytes < FORM_CACHE_MAX_BYTES {
+            // Note: record only when we have no nested optional/non-empty mismatch.
+            if record_form_cache(g, mut caches, cache_key, target, child, trace.remaining, trace.visits, trace.limits) {
+                if caches.form_cache.get_view(cache_key) is .Some(cached) {
+                    if try_replay_cached(mut trace, cached, frame, key, token, marker, own == 0)? is .Some(_) {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     let count = trace.frames[frame].counts.get_cloned(key) ?? 0
-    charge_names(mut trace, key.len() + marker.len() * 2)?
+    if trace.recording && marker_from_outer {
+        trace.outer_marker_refs += 2
+        charge_names(mut trace, key.len())?
+    } else {
+        charge_names(mut trace, key.len() + marker.len() * 2)?
+    }
     trace.frames[frame].counts.insert(key.clone(), count + 1)
     trace.path.push(Invocation { resource: key.clone(), occurrence: count, marker: marker.clone() })
+    if trace.recording {
+        trace.step_from_outer.push(marker_from_outer)
+        if trace.path.len() > trace.max_rel_depth { trace.max_rel_depth = trace.path.len() }
+    }
     let saved = trace.graphics
+    let saved_mops = trace.matrix_ops
     let ink = trace.ink.clone()
     let optional = trace.optional
     if trace.inspect {
         trace.calls.push(FormCall { parent: frame, resource: key.clone(), inherited: own == 0 })
         if lookup(g, target, "OC") != 0 { trace.optional += 1 }
-        enter_owner(g, target, child, mut trace.graphics, true)?
+        if enter_owner(g, target, child, mut trace.graphics, true)? && trace.recording {
+            trace.matrix_ops += 1
+            if trace.matrix_ops > trace.max_matrix_ops { trace.max_matrix_ops = trace.matrix_ops }
+        }
     }
-    walk_stream(g, mut trace, target, child, frame, move key, token, marker.clone())?
+    walk_stream(g, mut caches, mut trace, target, child, frame, move key, token, marker.clone(), marker_from_outer)?
     trace.graphics = saved
+    trace.matrix_ops = saved_mops
     trace.ink = move ink
     trace.optional = optional
+    if trace.recording { let _ = trace.step_from_outer.try_pop() }
     let _ = trace.path.try_pop()
 }
 
-// Only names need a token span. Count numeric operands as they arrive.
+// Only names need a token span. Count numeric operands as they arrive and cache up to 6 for cm.
 priv struct Operands {
     priv count: u64 = 0,
     priv start: u64 = 0,
@@ -198,14 +641,19 @@ priv struct Operands {
     priv last_name: Option<Token> = .None,
     priv last: TokKind = .Eof,
     priv numeric_prefix: bool = true,
+    priv num_spans: [Span; 6] = [NO_SPAN, NO_SPAN, NO_SPAN, NO_SPAN, NO_SPAN, NO_SPAN],
+    priv num_int: [bool; 6] = [false, false, false, false, false, false],
+    priv num_vals: [i64; 6] = [0, 0, 0, 0, 0, 0],
 }
 
 priv struct WalkState {
     priv state: u64 = 0,
     priv shape: Shape = Shape {},
     priv saved: Vec<Graphics> = [],
+    priv saved_mops: Vec<u64> = [],
     priv inks: Vec<Ink> = [],
     priv markers: Vec<str>,
+    priv marker_from_outer: Vec<bool>,
     priv operands: Operands = Operands {},
     priv containers: Vec<TokKind> = [],
     priv stack: u64 = 0,
@@ -244,10 +692,25 @@ priv fn record_painted_path(
     bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, names: u64,
     op: str, begin: u64, end: u64, st: WalkState,
 ) fails { Error } {
-    let marker = st.markers[st.markers.len() - 1]
+    let last_m = st.markers.len() - 1
+    let marker = st.markers[last_m]
+    let from_outer = st.marker_from_outer[last_m]
     if trace.rows.len() >= 500_000 || trace.path.len() > trace.visits { fail limit("painted paths") }
     trace.visits -= trace.path.len()
-    charge_names(mut trace, names + marker.len())?
+    if trace.recording {
+        for fo in trace.step_from_outer {
+            if fo { trace.outer_marker_refs += 1 }
+        }
+        if from_outer {
+            trace.outer_marker_refs += 1
+            charge_names(mut trace, names)?
+        } else {
+            charge_names(mut trace, names + marker.len())?
+        }
+        trace.row_from_outer.push(from_outer)
+    } else {
+        charge_names(mut trace, names + marker.len())?
+    }
     // A surrounding save/restore pair makes an in-place color change local.
     let next = peek_token(bytes, lex) catch { e => fail failure(e, .None) }
     let isolated = st.stack > 0 && next.kind is .Kw && tok_eq(bytes, next, "Q")
@@ -294,7 +757,7 @@ priv fn paint_op(
 }
 
 priv fn step_operator(
-    g: Graph, bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, states: u64,
+    g: Graph, mut caches: WorkCaches, bytes: [u8], lex: Lexer, mut trace: Trace, frame: u64, states: u64,
     names: u64, raw: [u8], t: Token, mut st: WalkState,
 ) fails { Error } {
     let n = st.operands.count
@@ -361,6 +824,7 @@ priv fn step_operator(
                 if trace.inspect {
                     if st.stack > 1024 { fail limit("graphics stack") }
                     st.saved.push(trace.graphics)
+                    if trace.recording { st.saved_mops.push(trace.matrix_ops) }
                 }
                 clear_paint(mut st)
             },
@@ -371,6 +835,9 @@ priv fn step_operator(
                 if trace.inspect {
                     let .Some(saved) = st.saved.try_pop() else { fail invalid("unmatched Q") }
                     trace.graphics = saved
+                    if trace.recording {
+                        if st.saved_mops.try_pop() is .Some(mops) { trace.matrix_ops = mops }
+                    }
                     if trace.active.len() > 0 {
                         let i = trace.active[trace.active.len() - 1]
                         if trace.marks[i].frame == frame && st.stack < trace.marks[i].depth {
@@ -459,21 +926,30 @@ priv fn step_operator(
             if !st.in_text { st.fill = span }
         } else if b0 == 'c' && b1 == 'm' {
             numbers(st.operands, 6)?
-            if trace.inspect { trace.graphics.matrix = concatenate(trace.graphics.matrix, bytes, start, t.tok_start)? }
+            if trace.inspect {
+                trace.graphics.matrix = concatenate_operands(trace.graphics.matrix, bytes, st.operands)?
+                if trace.recording {
+                    trace.matrix_ops += 1
+                    if trace.matrix_ops > trace.max_matrix_ops { trace.max_matrix_ops = trace.matrix_ops }
+                }
+            }
         } else if b0 == 'g' && b1 == 's' {
             if n != 1 { fail invalid("invalid gs") }
             let .Some(state_name) = st.operands.last_name else { fail invalid("expected a graphics state name") }
             let key = token_name(bytes, state_name)?
-            let state = indexed_lookup(g, mut trace.dict_cache, states, key)
+            let state = indexed_lookup(g, mut caches.dict_cache, states, key)
             if !(g.nodes[state] is .Dict(_)) { fail invalid("missing graphics state") }
+            let has_lw = false
             if trace.inspect {
                 st.state = state
                 let uses = trace.frames[frame].states.get_cloned(state) ?? 0
                 trace.frames[frame].states.insert(state, uses + 1)
-                graphics_state(g, state, mut trace.graphics)?
+                has_lw = graphics_state(g, state, mut trace.graphics)?
                 if trace.capture { ink_state(g, state, mut trace.ink)? }
+            } else {
+                has_lw = indexed_lookup(g, mut caches.dict_cache, state, "LW") != 0
             }
-            if indexed_lookup(g, mut trace.dict_cache, state, "LW") != 0 { st.width = NO_SPAN }
+            if has_lw { st.width = NO_SPAN }
         } else if b0 == 'B' && b1 == 'I' {
             fail unsupported("inline image in edited scope")
         } else if b0 == 'D' && b1 == 'o' {
@@ -483,7 +959,8 @@ priv fn step_operator(
             let .Some(resource) = st.operands.last_name else { fail invalid("expected a resource name") }
             let key = token_name(bytes, resource)?
             let token = Span { start, end: resource.tok_end }
-            invoke(g, mut trace, frame, move key, token, st.markers[st.markers.len() - 1])?
+            let last_m = st.markers.len() - 1
+            invoke(g, mut caches, mut trace, frame, move key, token, st.markers[last_m], st.marker_from_outer[last_m])?
         } else if (b0 == 's' && b1 == 'h') || (b0 == 'C' && b1 == 'S') || (b0 == 'S' && b1 == 'C') ||
             (b0 == 'c' && b1 == 's') || (b0 == 's' && b1 == 'c') {
             clear_paint(mut st)
@@ -501,30 +978,47 @@ priv fn step_operator(
             if st.markers.len() > pdf.MAX_DEPTH { fail limit("marked content") }
             if n != 1 { fail invalid("invalid BMC") }
             let .Some(tag) = st.operands.first_name else { fail invalid("expected a marked-content tag") }
-            st.markers.push(token_name(bytes, tag)?)
-            if trace.inspect { begin_mark(g, mut trace, frame, token_name(bytes, tag)?, "", t.tok_end, st)? }
+            let tag_name = token_name(bytes, tag)?
+            st.markers.push(tag_name.clone())
+            st.marker_from_outer.push(false)
+            if trace.inspect { begin_mark(g, mut caches.dict_cache, mut trace, frame, move tag_name, "", t.tok_end, st)? }
         } else if b0 == 'B' && b1 == 'D' && b2 == 'C' {
             if st.markers.len() > pdf.MAX_DEPTH { fail limit("marked content") }
             if n != 2 { fail invalid("invalid BDC") }
             let .Some(tag) = st.operands.first_name else { fail invalid("expected a marked-content tag") }
+            let tag_is_figure = (tag.end - tag.start) == 6 && std.bytes.eq(bytes[tag.start..tag.end], "Figure") &&
+                (if tag.kind is .Name { has_hash } { !has_hash } else { false })
+            let tag_name = if tag_is_figure { "Figure" } else { token_name(bytes, tag)? }
             if st.operands.last_name is .Some(prop) {
-                st.markers.push(token_name(bytes, prop)?)
+                let prop_name = token_name(bytes, prop)?
+                st.markers.push(prop_name.clone())
+                st.marker_from_outer.push(false)
+                if trace.inspect {
+                    begin_mark(g, mut caches.dict_cache, mut trace, frame, move tag_name, move prop_name, t.tok_end, st)?
+                }
             } else if st.operands.last is .LDict {
-                let outer = st.markers[st.markers.len() - 1]
-                let mark = if outer.len() > 0 { outer.clone() } else { token_name(bytes, tag)? }
-                st.markers.push(move mark)
+                let last_m = st.markers.len() - 1
+                let outer = st.markers[last_m]
+                let outer_flag = st.marker_from_outer[last_m]
+                if outer.len() > 0 || (trace.recording && outer_flag) {
+                    st.markers.push(outer.clone())
+                    st.marker_from_outer.push(outer_flag)
+                } else {
+                    st.markers.push(tag_name.clone())
+                    st.marker_from_outer.push(false)
+                }
+                if trace.inspect {
+                    begin_mark(g, mut caches.dict_cache, mut trace, frame, move tag_name, "", t.tok_end, st)?
+                }
             } else {
                 fail invalid("invalid BDC")
-            }
-            if trace.inspect {
-                let property = if st.operands.last_name is .Some(prop) { token_name(bytes, prop)? } else { "" }
-                begin_mark(g, mut trace, frame, token_name(bytes, tag)?, move property, t.tok_end, st)?
             }
         } else if b0 == 'E' && b1 == 'M' && b2 == 'C' {
             numbers(st.operands, 0)?
             if st.markers.len() <= 1 { fail invalid("unmatched EMC") }
             if trace.inspect { end_mark(mut trace, t.tok_start, st)? }
             let _ = st.markers.try_pop()
+            let _ = st.marker_from_outer.try_pop()
         } else if (b0 == 'S' && b1 == 'C' && b2 == 'N') || (b0 == 's' && b1 == 'c' && b2 == 'n') {
             clear_paint(mut st)
         }
@@ -536,21 +1030,41 @@ priv fn step_operator(
 }
 
 priv fn walk_bytes(
-    g: Graph, mut trace: Trace, stream_id: u64, resources: u64, parent: u64, move name: str, call: Span,
-    move outer_marker: str, move bytes: Vec<u8>, vectors_only: bool = false,
+    g: Graph, mut caches: WorkCaches, mut trace: Trace, stream_id: u64, resources: u64, parent: u64,
+    move name: str, call: Span, move outer_marker: str, outer_from_caller: bool,
+    move bytes: Vec<u8>, vectors_only: bool = false,
 ) fails { Error } {
     let frame = trace.frames.len()
     trace.frames.push(Frame {
         matrix: trace.graphics.matrix,
-        stream: stream_id, resources, parent, name: move name, call, bytes: [], counts: std.BTreeMap.new(),
+        stream: stream_id, resources, parent, name: move name, call, bytes: [], counts: Map.new(),
     })
+    if trace.recording {
+        let steps: Vec<CachedStep> = Vec.with_capacity(trace.path.len())
+        for si in 0..trace.path.len() {
+            let inv = trace.path[si]
+            let fo = trace.step_from_outer[si]
+            steps.push(CachedStep {
+                resource: inv.resource.clone(), occurrence: inv.occurrence,
+                marker: if fo { "" } else { inv.marker.clone() }, from_outer: fo,
+            })
+        }
+        trace.frame_rel_steps.push(move steps)
+    }
     trace.chains.push(trace.path.clone())
     // Each path shares its frame's call chain.
     let names = 0u64
-    for inv in trace.path { names += inv.resource.len() + inv.marker.len() }
-    let states = indexed_lookup(g, mut trace.dict_cache, resources, "ExtGState")
+    if trace.recording {
+        for si in 0..trace.path.len() {
+            names += trace.path[si].resource.len()
+            if !trace.step_from_outer[si] { names += trace.path[si].marker.len() }
+        }
+    } else {
+        for inv in trace.path { names += inv.resource.len() + inv.marker.len() }
+    }
+    let states = indexed_lookup(g, mut caches.dict_cache, resources, "ExtGState")
     let lex = new_lexer(0, bytes.len())
-    let st = WalkState { markers: [move outer_marker] }
+    let st = WalkState { markers: [move outer_marker], marker_from_outer: [outer_from_caller] }
     loop {
         if trace.visits == 0 { fail limit("content tokens") }
         trace.visits -= 1
@@ -569,26 +1083,41 @@ priv fn walk_bytes(
         }
         if nested { continue }
         if !(t.kind is .Kw) {
-            if st.operands.count >= 256 { fail limit("content operands") }
-            if st.operands.count == 0 {
+            let oc = st.operands.count
+            if oc >= 256 { fail limit("content operands") }
+            if oc == 0 {
                 st.operands.start = t.tok_start
                 st.operands.first_name = if t.kind is .Name { .. } { .Some(t) } else { .None }
             }
-            st.operands.count += 1
+            if oc < 6 {
+                match t.kind {
+                    .Int(v) => {
+                        st.operands.num_spans[oc] = Span { start: t.start, end: t.end }
+                        st.operands.num_int[oc] = true
+                        st.operands.num_vals[oc] = v
+                    },
+                    .Real => {
+                        st.operands.num_spans[oc] = Span { start: t.start, end: t.end }
+                        st.operands.num_int[oc] = false
+                    },
+                    _ => {},
+                }
+            }
+            st.operands.count = oc + 1
             st.operands.numeric_prefix = st.operands.numeric
             if !(t.kind is .Int(_)) && !(t.kind is .Real) { st.operands.numeric = false }
             st.operands.last_name = if t.kind is .Name { .. } { .Some(t) } else { .None }
             st.operands.last = t.kind
             continue
         }
-        if !vectors_only && tok_eq(bytes, t, "BI") {
+        if !vectors_only && (t.end - t.start) == 2 && bytes[t.start] == 'B' && bytes[t.start + 1] == 'I' {
             if trace.capture && trace.active.len() > 0 { fail unsupported("inline image in vector artwork") }
             numbers(st.operands, 0)?
             if st.in_text || st.path_start is .Some(_) { fail invalid("misplaced inline image") }
             skip_image(bytes, mut lex)?
             clear_paint(mut st)
         } else {
-            step_operator(g, bytes, lex, mut trace, frame, states, names, bytes[t.start..t.end], t, mut st)?
+            step_operator(g, mut caches, bytes, lex, mut trace, frame, states, names, bytes[t.start..t.end], t, mut st)?
         }
         st.operands = Operands {}
     }
@@ -600,29 +1129,31 @@ priv fn walk_bytes(
 }
 
 priv fn walk_stream(
-    g: Graph, mut trace: Trace, stream_id: u64, resources: u64, parent: u64, move name: str, call: Span,
-    move outer_marker: str,
+    g: Graph, mut caches: WorkCaches, mut trace: Trace, stream_id: u64, resources: u64, parent: u64,
+    move name: str, call: Span, move outer_marker: str, outer_from_caller: bool,
 ) fails { Error } {
     if trace.path.len() > pdf.MAX_DEPTH || trace.frames.len() >= trace.limits.frames { fail limit("Form traversal") }
     let budget = std.num.min<u64>(trace.remaining, trace.limits.stream)
-    let bytes = decoded_with(g, stream_id, budget, mut trace.inf_scratch)?
+    let bytes = decoded_with(g, stream_id, budget, mut caches.inf_scratch)?
     trace.remaining -= bytes.len()
-    walk_bytes(g, mut trace, stream_id, resources, parent, move name, call, move outer_marker, move bytes)?
+    if trace.recording {
+        trace.decoded_total += bytes.len()
+        if bytes.len() > trace.max_stream_len { trace.max_stream_len = bytes.len() }
+    }
+    walk_bytes(g, mut caches, mut trace, stream_id, resources, parent, move name, call, move outer_marker, outer_from_caller, move bytes)?
 }
 
 priv fn empty_trace() -> Trace {
     Trace {
         frames: Vec.with_capacity(64), chains: Vec.with_capacity(64), path: [],
         rows: Vec.with_capacity(256), targets: Vec.with_capacity(256),
-        dict_cache: std.BTreeMap.new(),
-        inf_scratch: std.compress.deflate.InflateScratch.new(),
         remaining: pdf.MAX_STREAM_DECODE, visits: 8_388_608,
     }
 }
 
 priv fn trace_page(
-    g: Graph, slot: Slot, inspect: bool = false, limits: ContentLimits = ContentLimits {},
-    capture: bool = false,
+    g: Graph, mut caches: WorkCaches, slot: Slot, inspect: bool = false,
+    limits: ContentLimits = ContentLimits {}, capture: bool = false,
 ) -> Trace fails { Error } {
     let leaf = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
     let resources = inherited(g, leaf, "Resources")?
@@ -636,13 +1167,13 @@ priv fn trace_page(
     if inspect {
         trace.inspect = true
         trace.calls.push(FormCall { parent: 0, resource: "", inherited: false })
-        enter_owner(g, leaf, resources, mut trace.graphics, false)?
+        let _ = enter_owner(g, leaf, resources, mut trace.graphics, false)?
     }
     if contents != 0 {
         let span = Span { start: 0, end: 0 }
         if g.nodes[contents] is .List(ids) {
             if ids.len() == 1 {
-                walk_stream(g, mut trace, ids[0], resources, std.u64.MAX, "", span, "")?
+                walk_stream(g, mut caches, mut trace, ids[0], resources, std.u64.MAX, "", span, "", false)?
             } else if ids.len() > 1 {
                 let combined: Vec<u8> = []
                 for i in 0..ids.len() {
@@ -654,14 +1185,14 @@ priv fn trace_page(
                         combined.push('\n')
                     }
                     let budget = std.num.min<u64>(trace.remaining, limits.stream)
-                    let chunk = decoded_with(g, ids[i], budget, mut trace.inf_scratch)?
+                    let chunk = decoded_with(g, ids[i], budget, mut caches.inf_scratch)?
                     trace.remaining -= chunk.len()
                     combined.append_move(move chunk)
                 }
-                walk_bytes(g, mut trace, 0, resources, std.u64.MAX, "", span, "", move combined)?
+                walk_bytes(g, mut caches, mut trace, 0, resources, std.u64.MAX, "", span, "", false, move combined)?
             }
         } else {
-            walk_stream(g, mut trace, contents, resources, std.u64.MAX, "", span, "")?
+            walk_stream(g, mut caches, mut trace, contents, resources, std.u64.MAX, "", span, "", false)?
         }
     }
     move trace
@@ -669,7 +1200,7 @@ priv fn trace_page(
 
 pub fn EditPage.paths(mut page: EditPage) -> Paths fails { Error } {
     let slot = page.work[0].order[page.offset]
-    let trace = trace_page(page.work[0].graph, slot) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let trace = trace_page(page.work[0].graph, mut page.work[0].caches, slot) catch { e => fail at_page(e, page.offset.to_i64()) }
     let chains = std.mem.take(mut trace.chains)
     let rows = std.mem.take(mut trace.rows)
     // Keep spans and decoded bytes only for the lifetime of this edit handle.

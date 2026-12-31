@@ -217,11 +217,17 @@ priv fn inflate_flate(bytes: [u8], budget: u64) -> Vec<u8> fails { Error } {
 priv fn decoded_with(
     g: Graph, id: u64, budget: u64, mut scratch: std.compress.deflate.InflateScratch,
 ) -> Vec<u8> fails { Error } {
-    let .Stream { data, .. } = g.nodes[id] else { fail invalid("missing stream") }
+    let .Stream { dict, data } = g.nodes[id] else { fail invalid("missing stream") }
     let bytes = stream_bytes(g, data)
-    if lookup(g, id, "F") != 0 { fail unsupported("external stream data") }
-    let filter_node = lookup(g, id, "Filter")
-    let parms_node = lookup(g, id, "DecodeParms")
+    let filter_node = 0u64
+    let parms_node = 0u64
+    if g.nodes[dictionary(g, dict)] is .Dict(entries) {
+        for e in entries {
+            if e.key == "F" { fail unsupported("external stream data") }
+            if e.key == "Filter" { filter_node = e.value }
+            else if e.key == "DecodeParms" { parms_node = e.value }
+        }
+    }
     let (filter, parm): (u64, u64) = if filter_node == 0 {
         (0, 0)
     } else if g.nodes[filter_node] is .List(fs) {
@@ -270,7 +276,8 @@ priv fn decoded(g: Graph, id: u64, budget: u64) -> Vec<u8> fails { Error } {
 }
 
 priv fn stream_with(
-    mut g: Graph, dict: u64, move content: Vec<u8>, mut scratch: std.compress.deflate.CompressScratch,
+    mut g: Graph, dict: u64, move content: Vec<u8>,
+    mut scratch: std.compress.deflate.CompressScratch, mut comp_buf: Vec<u8>,
 ) -> u64 fails { Error } {
     if content.len() > pdf.MAX_STREAM_DECODE { fail limit("stream size") }
     if lookup(g, dict, "F") != 0 { fail unsupported("external stream data") }
@@ -280,13 +287,13 @@ priv fn stream_with(
     // PNG already compresses the raster. Keep the original payload directly accessible.
     let png: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
     if content.len() > 64 && !std.bytes.eq(content[0..8], png) {
-        let compressed: Vec<u8> = Vec.with_capacity(content.len() + 64)
-        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(content, 1, mut scratch, mut compressed)
-        if compressed.len() < content.len() {
+        comp_buf.clear()
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(content, 1, mut scratch, mut comp_buf)
+        if comp_buf.len() < content.len() {
             let filter = add(mut g, .Name("FlateDecode"))
             put(mut g, dict, "Filter", filter)?
             if g.major == 1 && g.minor < 2 { g.minor = 2 }
-            return indirect(mut g, .Stream { dict, data: .Owned(move compressed) })
+            return indirect(mut g, .Stream { dict, data: .Owned(comp_buf.view_of().to_vec()) })
         }
     }
     indirect(mut g, .Stream { dict, data: .Owned(move content) })
@@ -294,5 +301,6 @@ priv fn stream_with(
 
 priv fn stream(mut g: Graph, dict: u64, move content: Vec<u8>) -> u64 fails { Error } {
     let scratch = std.compress.deflate.CompressScratch.new()
-    stream_with(mut g, dict, move content, mut scratch)?
+    let comp_buf: Vec<u8> = []
+    stream_with(mut g, dict, move content, mut scratch, mut comp_buf)?
 }

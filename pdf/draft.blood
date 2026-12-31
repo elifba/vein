@@ -19,6 +19,29 @@ priv struct Slot {
     priv revision: u64,
 }
 
+priv struct WorkCaches {
+    priv shared_forms: Map<(u64, u64, bool, str), (u64, bool)>,
+    priv comp_scratch: std.compress.deflate.CompressScratch,
+    priv comp_buf: Vec<u8>,
+    priv dict_cache: Map<u64, Vec<u64>>,
+    priv inf_scratch: std.compress.deflate.InflateScratch,
+    priv decoded_pool: Vec<Vec<u8>>,
+    priv pool_bytes: u64 = 0,
+    priv form_cache: Map<FormCacheKey, CachedForm>,
+}
+
+priv fn empty_caches() -> WorkCaches {
+    WorkCaches {
+        shared_forms: Map.new(),
+        comp_scratch: std.compress.deflate.CompressScratch.new(),
+        comp_buf: [],
+        dict_cache: Map.new(),
+        inf_scratch: std.compress.deflate.InflateScratch.new(),
+        decoded_pool: [],
+        form_cache: Map.new(),
+    }
+}
+
 priv struct Work {
     priv id: u64,
     priv composed: bool = false,
@@ -26,6 +49,7 @@ priv struct Work {
     priv destinations: Vec<Destination> = [],
     priv keep_original: bool,
     priv graph: Graph,
+    priv caches: WorkCaches,
     priv order: Vec<Slot>,
     priv dirty: bool,
 }
@@ -68,7 +92,7 @@ priv fn start(source: Document, move order: Vec<Slot>) -> Draft fails { Error } 
     let keep_original = can_match_original(order.view_of(), source.index.len())
     let work = Work {
         id: std.sync.next_unique_id(), next_occurrence: order.len(),
-        keep_original, graph: move graph, order: move order, dirty: false,
+        keep_original, graph: move graph, caches: empty_caches(), order: move order, dirty: false,
     }
     Draft { work: [move work] }
 }

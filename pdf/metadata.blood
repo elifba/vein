@@ -87,8 +87,8 @@ priv fn read_title(bytes: [u8], mut doc: pdf.Doc) -> Option<str> fails { Error }
 
 pub fn Document.title(doc: Document) -> Option<str> fails { Error } {
     let data = doc.bytes()
-    let result = doc.cache.with(|mut reader: pdf.Doc| -> Result<Option<str>, Error> {
-        try read_title(data, mut reader)
+    let result = doc.cache.with(|mut cache: DocCache| -> Result<Option<str>, Error> {
+        try read_title(data, mut cache.doc)
     })
     match move result {
         .Ok(title) => move title,
@@ -137,6 +137,93 @@ priv fn label_number(style: str, number: u64, budget: u64) -> str fails { Error 
         if style == "r" { return std.text.ascii_lower_str(text) }
     } else { fail invalid("unknown page label style") }
     move text
+}
+
+priv fn doc_unsigned(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> u64 fails { Error } {
+    let .Int(v) = pdf.arena_get(doc.arena, id) else { fail invalid("expected an unsigned integer") }
+    if v < 0 { fail invalid("unsigned integer") }
+    v.to_u64()
+}
+
+priv fn read_doc_labels(
+    data: [u8], mut doc: pdf.Doc, count: u64, max_bytes: u64, max_label: u64,
+) -> Vec<Option<str>> fails { Error } {
+    let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    let .Some(tree) = strict_doc_entry(data, mut doc, root, "PageLabels")? else {
+        return Vec.filled(count, .None)
+    }
+    if !(pdf.arena_get(doc.arena, tree) is .Dict { .. }) { fail invalid("invalid page labels") }
+    if strict_doc_entry(data, mut doc, tree, "Kids")? is .Some(_) { fail unsupported("nested page label tree") }
+    let .Some(nums_id) = strict_doc_entry(data, mut doc, tree, "Nums")? else { fail invalid("expected an array") }
+    let .Array { start: nums_start, len: nums_len } = pdf.arena_get(doc.arena, nums_id) else {
+        fail invalid("expected an array")
+    }
+    let n = nums_len.to_u64()
+    if n == 0 || n % 2 != 0 { fail invalid("page label pairs") }
+    let nums: Vec<pdf.ObjId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = doc.arena.items()[nums_start.to_u64() + i]
+        nums.push(pdf.resolve_obj(data, mut doc, item) catch { e => fail failure(e, .None) })
+    }
+    let base: Vec<u64> = Vec.filled(count, 0)
+    let rule: Vec<Option<pdf.ObjId>> = Vec.filled(count, .None)
+    let end = count
+    for i in 0..n / 2 {
+        let j = n - 2 * (i + 1)
+        let first = doc_unsigned(data, mut doc, nums[j])?
+        if first >= end { fail invalid("page label ranges") }
+        let target = nums[j + 1]
+        for k in first..end {
+            base[k] = first
+            rule[k] = .Some(target)
+        }
+        end = first
+    }
+    let result: Vec<Option<str>> = Vec.with_capacity(count)
+    let remaining = max_bytes
+    for i in 0..count {
+        let .Some(dict) = rule[i] else { result.push(.None); continue }
+        let delta = i - base[i]
+        if !(pdf.arena_get(doc.arena, dict) is .Dict { .. }) { fail invalid("page label") }
+        let label = if strict_doc_entry(data, mut doc, dict, "P")? is .Some(prefix) {
+            if pdf.arena_get(doc.arena, prefix) is .Str(span) {
+                pdf_text(span_bytes(data, doc, span))?
+            } else { "" }
+        } else { "" }
+        let bound = std.num.min<u64>(remaining, max_label)
+        if label.len() > bound { fail limit("page label length") }
+        if strict_doc_entry(data, mut doc, dict, "S")? is .Some(style_id) {
+            if pdf.arena_get(doc.arena, style_id) is .Name(span) {
+                let style = std.bytes.to_str_ascii(span_bytes(data, doc, span)) catch {
+                    _ => fail invalid("unknown page label style")
+                }
+                let first = if strict_doc_entry(data, mut doc, dict, "St")? is .Some(st) {
+                    doc_unsigned(data, mut doc, st)?
+                } else { 1u64 }
+                if first == 0 || first > 1_000_000 { fail limit("page label start") }
+                let suffix = label_number(style, first + delta, bound - label.len())?
+                label.push(suffix)
+            }
+        }
+        if label.len() > bound { fail limit("page label length") }
+        remaining -= label.len()
+        result.push(.Some(move label))
+    }
+    move result
+}
+
+/// Return printed labels in document order without creating a Draft.
+pub fn Document.labels(doc: Document, max_bytes: u64, max_label: u64) -> Vec<Option<str>> fails { Error } {
+    let data = doc.bytes()
+    let count = doc.index.len()
+    let result = doc.cache.with(|mut cache: DocCache| -> Result<Vec<Option<str>>, Error> {
+        try read_doc_labels(data, mut cache.doc, count, max_bytes, max_label)
+    })
+    match move result {
+        .Ok(labels) => move labels,
+        .Err(e) => fail move e,
+    }
 }
 
 /// Return printed labels in draft order. An absent rule leaves the label unset.

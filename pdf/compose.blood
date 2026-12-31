@@ -11,7 +11,7 @@ pub fn new(numbered: bool = false) -> Draft {
     if numbered { let _ = automatic_label(mut graph) }
     let work = Work {
         id: std.sync.next_unique_id(), keep_original: false, next_occurrence: 0,
-        graph: move graph, order: [], dirty: true, composed: true,
+        graph: move graph, caches: empty_caches(), order: [], dirty: true, composed: true,
     }
     Draft { work: [move work] }
 }
@@ -66,10 +66,38 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
 // Only references within the incoming graph are rebased. The caller chooses its roots.
 priv fn graft(mut g: Graph, move source: Graph) fails { Error } {
     let offset = g.nodes.len() - 1
-    let shared = g.backing.len() == source.backing.len() && std.bytes.eq(g.backing.view_of(), source.backing.view_of())
-    let bytes = if shared { 0u64 } else { g.backing.len() }
-    if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
-        source.backing.len() > pdf.MAX_FILE_SIZE - bytes { fail limit("combined document") }
+    let existing_bytes: u64 = 0
+    for b in g.backings { existing_bytes += b.len() }
+    let base_len = g.backings.len()
+    let buf_map: Vec<u32> = Vec.with_capacity(source.backings.len())
+    let added_bytes: u64 = 0
+    for i in 0..source.backings.len() {
+        let sb = source.backings[i].view_of()
+        let matched: Option<u32> = .None
+        for j in 0..base_len {
+            if g.backings[j].len() == sb.len() && std.bytes.eq(g.backings[j].view_of(), sb) {
+                matched = .Some(j.to_u32())
+                break
+            }
+        }
+        if matched is .Some(idx) {
+            buf_map.push(idx)
+        } else {
+            if sb.len() > pdf.MAX_FILE_SIZE - existing_bytes - added_bytes { fail limit("combined document") }
+            added_bytes += sb.len()
+            buf_map.push(std.u32.MAX)
+        }
+    }
+    if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset {
+        fail limit("combined document")
+    }
+    for i in 0..source.backings.len() {
+        if buf_map[i] == std.u32.MAX {
+            buf_map[i] = g.backings.len().to_u32()
+            let moved = std.mem.replace(mut source.backings[i], std.bytes.Bytes.new())
+            g.backings.push(move moved)
+        }
+    }
     for i in 1..source.nodes.len() {
         let v = std.mem.replace(mut source.nodes[i], .Null)
         let mapped: Value = match move v {
@@ -83,7 +111,7 @@ priv fn graft(mut g: Graph, move source: Graph) fails { Error } {
             },
             .Stream { dict, data } => {
                 let content = match move data {
-                    .Source { start, len } => StreamData.Source { start: bytes + start, len },
+                    .Source { buf, start, len } => StreamData.Source { buf: buf_map[buf.to_u64()], start, len },
                     .Owned(raw) => StreamData.Owned(move raw),
                 }
                 .Stream { dict: dict + offset, data: move content }
@@ -92,11 +120,6 @@ priv fn graft(mut g: Graph, move source: Graph) fails { Error } {
         }
         g.nodes.push(move mapped)
         g.indirect.push(source.indirect[i])
-    }
-    if g.backing.len() == 0 {
-        g.backing = move source.backing
-    } else if !shared {
-        g.backing.push_bytes(source.backing.view_of())
     }
     if source.major > g.major || (source.major == g.major && source.minor > g.minor) {
         g.major = source.major

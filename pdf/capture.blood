@@ -149,12 +149,12 @@ priv fn check_box(g: Graph, id: u64, m: Matrix, box: Rect) fails { Error } {
     }
 }
 
-priv fn stroke_bounds(g: Graph, leaf: u64, trace: Trace, i: u64, width: f64) fails { Error } {
+priv fn stroke_bounds(g: Graph, pool: [Vec<u8>], leaf: u64, trace: Trace, i: u64, width: f64) fails { Error } {
     let target = trace.targets[i]
     let ink = trace.samples[i]
     let radius = width * ink.miter.max(std.f64.sqrt(2.0)) / 2.0
     if !radius.is_finite() || width <= 0.0 { fail request("invalid maximum stroke width") }
-    let bytes = trace.frames[target.frame].bytes.view_of()
+    let bytes = frame_bytes(pool, trace.frames[target.frame])
     let r = extent(bytes, target.start, target.operator_start, trace.matrices[i])?
     let expanded = Rect { x0: r.x0 - radius, y0: r.y0 - radius, x1: r.x1 + radius, y1: r.y1 + radius }
     for v in [expanded.x0, expanded.y0, expanded.x1, expanded.y1] {
@@ -181,13 +181,13 @@ pub fn EditPage.sample(page: EditPage, index: u64, max_width: Option<f64> = .Non
     let shape = target.shape
     if target.clipped || (!shape.any && !shape.drawn) { fail request("incomplete vector path") }
     if trace.samples[index].unknown_stroke || trace.samples[index].unknown_fill { fail unsupported("unknown color space") }
-    let bytes = trace.frames[target.frame].bytes.view_of()
+    let bytes = frame_bytes(page.work[0].caches.decoded_pool, trace.frames[target.frame])
     let op = bytes[target.operator_start]
     let slot = page.work[0].order[page.offset]
     if op != 'f' && op != 'F' && max_width is .Some(width) {
         let g = page.work[0].graph
         let leaf = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
-        stroke_bounds(g, leaf, trace, index, width)?
+        stroke_bounds(g, page.work[0].caches.decoded_pool, leaf, trace, index, width)?
     }
     Sample {
         page: slot.occurrence, revision: slot.revision, ordinal: index,

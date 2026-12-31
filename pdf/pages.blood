@@ -34,8 +34,8 @@ pub fn Pages.get(pages: Pages, index: i64) -> Page fails { Error } {
     let offset = position(index, pages.len())?
     let info = pages.doc.index[offset]
     let data = pages.doc.bytes()
-    let result = pages.doc.cache.with(|mut doc: pdf.Doc| -> Result<Page, pdf.Error> {
-        try read_page(data, mut doc, info, offset.to_i64())
+    let result = pages.doc.cache.with(|mut cache: DocCache| -> Result<Page, pdf.Error> {
+        try read_page(data, mut cache.doc, info, offset.to_i64())
     })
     match move result {
         .Ok(page) => move page,

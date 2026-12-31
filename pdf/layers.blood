@@ -45,8 +45,8 @@ priv fn page_form(mut g: Graph, leaf: u64, bounds: Rect, ungroup: bool) -> u64 f
         if value != 0 { put(mut g, dict, key, value)? }
     }
     // Imported stream bytes stay in the shared source buffer until edited.
-    let .Stream { data: .Source { start, len }, .. } = g.nodes[stream_id] else { fail invalid("invalid page stream") }
-    indirect(mut g, .Stream { dict, data: .Source { start, len } })
+    let .Stream { data: .Source { buf, start, len }, .. } = g.nodes[stream_id] else { fail invalid("invalid page stream") }
+    indirect(mut g, .Stream { dict, data: .Source { buf, start, len } })
 }
 
 /// Import unrotated page artwork in default user space. Page annotations are excluded.
