@@ -107,6 +107,10 @@ priv fn graphics_state(g: Graph, state: u64, mut ctx: Graphics) fails { Error } 
 }
 
 priv fn enter_owner(g: Graph, owner: u64, resources: u64, mut ctx: Graphics, form: bool) fails { Error } {
+    for key in ["ExtGState", "XObject"] {
+        let map = lookup(g, resources, key)
+        if map != 0 && !(g.nodes[map] is .Dict(_)) { fail request("invalid $key resource dictionary") }
+    }
     let group = lookup(g, owner, "Group")
     if group != 0 {
         let space = lookup(g, group, "CS")

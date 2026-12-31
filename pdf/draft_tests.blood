@@ -1126,9 +1126,9 @@ test "attachment trees reject cycles, repeated nodes, ambiguous shapes and dupli
     }
 }
 
-priv fn marked_form(body: str) -> std.bytes.Bytes {
+priv fn marked_form(body: str, extra: str = "") -> std.bytes.Bytes {
     let calls = "/Span BMC /Figure /Row BDC q 2 0 0 2 3 4 cm /Glyph Do Q /Glyph Do EMC EMC"
-    let resources = "<< /Properties << /Ink << >> >> /ExtGState << /A << /Type /ExtGState /CA .5 /ca 0 >> >> >>"
+    let resources = "<< $extra /Properties << /Ink << >> >> /ExtGState << /A << /Type /ExtGState /CA .5 /ca 0 >> >> >>"
     fixture([
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 100 200] >>",
@@ -1136,6 +1136,15 @@ priv fn marked_form(body: str) -> std.bytes.Bytes {
         "<< /Length ${calls.len()} >>\nstream\n$calls\nendstream",
         "<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 4 5] /Resources $resources /Length ${body.len()} >>\nstream\n$body\nendstream",
     ])
+}
+
+test "content inspection checks unused resource maps on nested Forms" {
+    let doc = open(marked_form("q Q", "/XObject []"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert (try page.content()) is .Err(.Invalid { .. })
 }
 
 test "marked content retains nested ranges and transforms per invocation" {
