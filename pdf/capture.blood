@@ -1,0 +1,185 @@
+namespace x.pdf
+
+@derive(Copy)
+priv struct Ink {
+    priv style: PathStyle = PathStyle {
+        width: 1.0, stroke: .Gray(0.0), fill: .Gray(0.0), stroke_alpha: 1.0, fill_alpha: 1.0,
+    },
+    priv miter: f64 = 10.0,
+    priv clip: Option<Rect> = .None,
+    priv unknown_color: bool = false,
+}
+
+priv fn ink_state(g: Graph, state: u64, mut ink: Ink) fails { Error } {
+    let width = lookup(g, state, "LW")
+    if width != 0 { ink.style.width = scalar_value(g, width)? }
+    let miter = lookup(g, state, "ML")
+    if miter != 0 { ink.miter = scalar_value(g, miter)? }
+    let stroke = lookup(g, state, "CA")
+    if stroke != 0 { ink.style.stroke_alpha = scalar_value(g, stroke)? }
+    let fill = lookup(g, state, "ca")
+    if fill != 0 { ink.style.fill_alpha = scalar_value(g, fill)? }
+    if ink.style.width < 0.0 || ink.miter < 0.0 { fail invalid("negative line style") }
+}
+
+priv fn track_ink(bytes: [u8], raw: [u8], span: Span, mut trace: Trace, mut st: WalkState) fails { Error } {
+    let op = std.bytes.to_str_ascii(raw) ?? ""
+    match op {
+        "q" => {
+            if st.stack >= 64 { fail limit("capture graphics stack") }
+            st.inks.push(trace.ink)
+        },
+        "Q" => {
+            let .Some(ink) = st.inks.try_pop() else { fail invalid("unmatched Q") }
+            trace.ink = ink
+        },
+        "G" | "g" | "RG" | "rg" => {
+            let lex = new_lexer(span.start, span.end)
+            let stroke = op == "G" || op == "RG"
+            let color = device_color(bytes, mut lex, stroke)?
+            if stroke { trace.ink.style.stroke = color } else { trace.ink.style.fill = color }
+        },
+        "w" | "M" => {
+            numbers(st.operands, 1)?
+            let lex = new_lexer(span.start, span.end)
+            let n = operand(bytes, mut lex)?
+            if n < 0.0 { fail invalid("negative line style") }
+            if op == "M" { trace.ink.miter = n } else { trace.ink.style.width = n }
+        },
+        "K" | "k" | "CS" | "cs" | "SC" | "sc" | "SCN" | "scn" => {
+            trace.ink.unknown_color = true
+            if trace.active.len() > 0 { fail unsupported("non-device color in vector artwork") }
+        },
+        "BT" | "sh" => {
+            if trace.active.len() > 0 { fail unsupported("text or shading in vector artwork") }
+        },
+        _ => {},
+    }
+}
+
+priv fn intersect(r: Rect, clip: Option<Rect>) -> Rect {
+    let .Some(c) = clip else { return r }
+    Rect { x0: r.x0.max(c.x0), y0: r.y0.max(c.y0), x1: r.x1.min(c.x1), y1: r.y1.min(c.y1) }
+}
+
+priv fn include_point(mut box: Rect, m: Matrix, x: f64, y: f64) fails { Error } {
+    let a = m.a * x + m.c * y + m.e
+    let b = m.b * x + m.d * y + m.f
+    if !a.is_finite() || !b.is_finite() { fail unsupported("path extent overflow") }
+    box.x0 = box.x0.min(a)
+    box.x1 = box.x1.max(a)
+    box.y0 = box.y0.min(b)
+    box.y1 = box.y1.max(b)
+}
+
+// Cubic control points overestimate the extent, so a successful check is conservative.
+priv fn extent(bytes: [u8], start: u64, end: u64, matrix: Matrix) -> Rect fails { Error } {
+    let lex = new_lexer(start, end)
+    let pair: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n = 0u64
+    let big = std.f64.MAX
+    let box = Rect { x0: big, y0: big, x1: -big, y1: -big }
+    loop {
+        let t = read_token(bytes, mut lex)?
+        if t.kind is .Eof { break }
+        if !(t.kind is .Kw) {
+            if n >= 6 { fail invalid("invalid path arguments") }
+            pair[n] = numeric_value(bytes[t.start..t.end])?
+            n += 1
+            continue
+        }
+        if tok_eq(bytes, t, "re") {
+            let x = pair[0] + pair[2]
+            let y = pair[1] + pair[3]
+            include_point(mut box, matrix, pair[0], pair[1])?
+            include_point(mut box, matrix, pair[0], y)?
+            include_point(mut box, matrix, x, pair[1])?
+            include_point(mut box, matrix, x, y)?
+        } else {
+            for i in 0..n / 2 { include_point(mut box, matrix, pair[i * 2], pair[i * 2 + 1])? }
+        }
+        n = 0
+    }
+    if box.x0 > box.x1 { fail invalid("empty path") }
+    box
+}
+
+/// Record the effective style of vector paths inside marked content.
+pub fn EditPage.capture(mut page: EditPage, limits: ContentLimits = ContentLimits {}) -> Content fails { Error } {
+    read_content(mut page, limits, true)?
+}
+
+pub struct Sample {
+    priv page: u64,
+    priv revision: u64,
+    priv ordinal: u64,
+    pub style: PathStyle,
+    pub matrix: Matrix,
+    pub closed: bool,
+    pub frame: u64,
+}
+
+priv fn check_box(g: Graph, id: u64, m: Matrix, box: Rect) fails { Error } {
+    let v = items(g, id)?
+    if v.len() != 4 { fail invalid("invalid export bounds") }
+    let left = scalar_value(g, v[0])?
+    let bottom = scalar_value(g, v[1])?
+    let right = scalar_value(g, v[2])?
+    let top = scalar_value(g, v[3])?
+    let det = m.a * m.d - m.b * m.c
+    if !det.is_finite() || det == 0.0 { fail unsupported("singular export bounds") }
+    for x in [box.x0, box.x1] {
+        for y in [box.y0, box.y1] {
+            let px = (m.d * (x - m.e) - m.c * (y - m.f)) / det
+            let py = (m.a * (y - m.f) - m.b * (x - m.e)) / det
+            if !(px >= left && px <= right && py >= bottom && py <= top) {
+                fail request("maximum stroke width exceeds export bounds")
+            }
+        }
+    }
+}
+
+priv fn stroke_bounds(g: Graph, leaf: u64, trace: Trace, i: u64, width: f64) fails { Error } {
+    let target = trace.targets[i]
+    let ink = trace.samples[i]
+    let radius = width * ink.miter.max(std.f64.sqrt(2.0)) / 2.0
+    if !radius.is_finite() || width <= 0.0 { fail request("invalid maximum stroke width") }
+    let bytes = trace.frames[target.frame].bytes.view_of()
+    let r = extent(bytes, target.start, target.operator_start, trace.matrices[i])?
+    let expanded = Rect { x0: r.x0 - radius, y0: r.y0 - radius, x1: r.x1 + radius, y1: r.y1 + radius }
+    for v in [expanded.x0, expanded.y0, expanded.x1, expanded.y1] {
+        if !v.is_finite() { fail unsupported("stroke extent overflow") }
+    }
+    let box = intersect(expanded, ink.clip)
+    if box.x0 > box.x1 || box.y0 > box.y1 { return }
+    let frame = target.frame
+    while frame != 0 {
+        let f = trace.frames[frame]
+        check_box(g, lookup(g, f.stream, "BBox"), f.matrix, box)?
+        frame = f.parent
+    }
+    check_box(g, inherited(g, leaf, "MediaBox")?, Matrix {}, box)?
+}
+
+/// If supplied, max_width is the stroke extent to check in page user units.
+pub fn EditPage.sample(page: EditPage, index: u64, max_width: Option<f64> = .None) -> Sample fails { Error } {
+    let .Some(trace) = page.trace else { fail request("missing page trace") }
+    if index >= trace.samples.len() { fail request("path was not captured") }
+    let target = trace.targets[index]
+    let shape = target.shape
+    if target.clipped || (!shape.any && !shape.drawn) { fail request("incomplete vector path") }
+    if trace.samples[index].unknown_color { fail unsupported("unknown color space") }
+    let bytes = trace.frames[target.frame].bytes.view_of()
+    let op = bytes[target.operator_start]
+    let slot = page.work[0].order[page.offset]
+    if op != 'f' && op != 'F' && max_width is .Some(width) {
+        let g = page.work[0].graph
+        let leaf = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
+        stroke_bounds(g, leaf, trace, index, width)?
+    }
+    Sample {
+        page: slot.occurrence, revision: slot.revision, ordinal: index,
+        frame: target.frame, style: trace.samples[index].style, matrix: trace.matrices[index],
+        closed: shape.previous && (!shape.drawn || shape.closed || op == 's' || op == 'b'),
+    }
+}

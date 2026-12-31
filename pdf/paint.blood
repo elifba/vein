@@ -161,7 +161,7 @@ priv fn revision_key(trace: Trace, revision: Revision, changes: [Paint]) -> str 
         let change = changes[index]
         if change.property is .Style(edit) {
             let start = trace.targets[change.ordinal].start
-            key.push_str("S$start:${change.command}:${edit.stroke}:${edit.fill}:${edit.op}")
+            key.push_str("S$start:${change.command}:${edit.stroke}:${edit.fill}:${edit.op}:${edit.marker}")
         }
     }
     for (index, id) in revision.children { key.push_str("C${trace.frames[index].call.start}:$id") }
@@ -287,6 +287,7 @@ pub struct PaintOperands {
 }
 
 priv struct StyleEdit {
+    priv marker: str = "",
     priv name: str,
     priv span: Span,
     priv stroke: str,
@@ -315,7 +316,7 @@ priv fn color_command(parts: [str], stroke: bool) -> str fails { Error } {
     "${parts[0]} ${parts[1]} ${parts[2]} $op"
 }
 
-pub fn IsolatedPath.paint(path: IsolatedPath, values: PaintOperands, operator: str) -> Paint fails { Error } {
+priv fn style_command(values: PaintOperands, operator: str) -> str fails { Error } {
     match operator {
         "s" | "S" | "f" | "f*" | "B" | "B*" | "b" | "b*" => {},
         _ => fail request("invalid paint operator"),
@@ -325,13 +326,30 @@ pub fn IsolatedPath.paint(path: IsolatedPath, values: PaintOperands, operator: s
     checked_operand(values.fill_alpha, true)?
     let stroke = color_command(values.stroke, true)?
     let fill = color_command(values.fill, false)?
+    "${values.width} w $stroke $fill"
+}
+
+pub fn IsolatedPath.paint(path: IsolatedPath, values: PaintOperands, operator: str) -> Paint fails { Error } {
     let edit = StyleEdit {
         name: path.state_name.clone(), span: path.state_span,
         stroke: values.stroke_alpha.clone(), fill: values.fill_alpha.clone(), op: operator.clone(),
     }
     Paint {
         page: path.page, revision: path.revision, ordinal: path.ordinal,
-        property: .Style(move edit), command: "${values.width} w $stroke $fill",
+        property: .Style(move edit), command: style_command(values, operator)?,
+    }
+}
+
+/// Wrap the captured geometry with its own graphics state and marked-content property.
+pub fn Sample.isolate(path: Sample, marker: str, values: PaintOperands, operator: str) -> Paint fails { Error } {
+    simple_name(marker)?
+    let edit = StyleEdit {
+        marker: marker.clone(), name: "", span: NO_SPAN,
+        stroke: values.stroke_alpha.clone(), fill: values.fill_alpha.clone(), op: operator.clone(),
+    }
+    Paint {
+        page: path.page, revision: path.revision, ordinal: path.ordinal,
+        property: .Style(move edit), command: style_command(values, operator)?,
     }
 }
 
@@ -341,33 +359,61 @@ priv fn apply_styles(
     if revision.styles.len() == 0 { return }
     let states = edit_resources(mut g, frame, mut revision, "ExtGState")?
     let counts: std.BTreeMap<(u64, str, str), u64> = std.BTreeMap.new()
+    let markers: std.BTreeSet<str> = std.BTreeSet.new()
+    let properties: Vec<Field> = []
+    let existing = lookup(g, frame.resources, "Properties")
     for index in revision.styles {
         let change = changes[index]
         let .Style(edit) = change.property else { fail request("missing style") }
+        if edit.marker != "" {
+            if lookup(g, existing, edit.marker) != 0 || !markers.insert(edit.marker.clone()) { fail request("marker collision") }
+            properties.push(Field { key: edit.marker.clone(), value: add(mut g, .Dict([])) })
+            continue
+        }
         let key = (targets[change.ordinal].state, edit.stroke.clone(), edit.fill.clone())
         let n = counts.get_cloned(key) ?? 0
         counts.insert(move key, n + 1)
+    }
+    if properties.len() != 0 {
+        if existing != 0 {
+            let .Dict(entries) = g.nodes[existing] else { fail invalid("invalid Properties") }
+            for entry in entries { properties.push(entry.clone()) }
+        }
+        let props = add(mut g, .Dict(move properties))
+        put(mut g, revision.resources, "Properties", props)?
     }
     let assigned: std.BTreeMap<(u64, str, str), str> = std.BTreeMap.new()
     for index in revision.styles {
         let change = changes[index]
         let target = targets[change.ordinal]
         let .Style(edit) = change.property else { fail request("missing style") }
-        if !has_span(target.width) || !has_span(target.fill) || target.state == 0 {
+        let wrap = edit.marker != ""
+        if !wrap && (!has_span(target.width) || !has_span(target.fill) || target.state == 0) {
             fail request("missing isolated path")
         }
-        let key = (target.state, edit.stroke.clone(), edit.fill.clone())
+        let key = (if wrap { 0u64 } else { target.state }, edit.stroke.clone(), edit.fill.clone())
         let name = if assigned.get_cloned(key) is .Some(existing) { move existing } else {
-            let state = copy_dict(mut g, target.state)?
+            let state = if wrap {
+                let kind = add(mut g, .Name("ExtGState"))
+                indirect(mut g, .Dict([Field { key: "Type", value: kind }]))
+            } else { copy_dict(mut g, target.state)? }
             let stroke = add(mut g, .Scalar(edit.stroke.clone()))
             let fill = add(mut g, .Scalar(edit.fill.clone()))
             put(mut g, state, "CA", stroke)?
             put(mut g, state, "ca", fill)?
-            let all = counts.get_cloned(key) == frame.states.get_cloned(target.state)
+            let all = !wrap && counts.get_cloned(key) == frame.states.get_cloned(target.state)
             let value = if !frame.lends_resources && all { edit.name.clone() } else { unused_name(g, states, "GS", state) }
             put(mut g, states, value, state)?
             assigned.insert(move key, value.clone())
             move value
+        }
+        if wrap {
+            let span = Span { start: target.start, end: target.start }
+            let prefix = "/Figure /${edit.marker} BDC\nq ${change.command} /$name gs\n"
+            revision.patches.push(Patch { span, text: move prefix })
+            let op = Span { start: target.operator_start, end: target.end }
+            revision.patches.push(Patch { span: op, text: "${edit.op}\nQ EMC" })
+            continue
         }
         if name != edit.name { revision.patches.push(Patch { span: edit.span, text: "/$name" }) }
         let colors = Span { start: target.width.start, end: target.fill.end }

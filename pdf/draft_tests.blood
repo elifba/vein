@@ -1443,3 +1443,46 @@ test "layer markers cannot inject commands or refer to foreign drafts" {
     let foreign = other.pages()
     assert (try foreign.add_layers(size, [Layer { form: forms[0] }])) is .Err(_)
 }
+
+test "capture inherits paint, restores graphics state and isolates repeated calls" {
+    let source = open(linked("/Figure /R BDC q 2 w .1 .2 .3 rg /Frame Do Q /Frame Do EMC"))?
+    defer source.close()
+    let draft = source.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let content = page.capture()?
+    assert content.paths.len() == 2
+    let a = page.sample(0, .Some(0.5))?
+    let b = page.sample(1)?
+    assert a.style.width == 2.0 && b.style.width == 1.0 && a.frame != b.frame
+    assert a.style.fill == DeviceColor.RGB(0.1, 0.2, 0.3) && b.style.fill == DeviceColor.Gray(0.0)
+    assert (try page.sample(0, .Some(2.0))) is .Err(_)
+    let values = PaintOperands { width: "2", stroke: ["0"], fill: [".1", ".2", ".3"], stroke_alpha: "0.5", fill_alpha: "1" }
+    page.apply([a.isolate("Paint", values, "S")?])?
+    let result = draft.finish()?
+    defer result.close()
+    let other = result.draft()?
+    let again = other.pages()
+    let leaf = again.first()?
+    let after = leaf.content()?
+    assert after.marks.len() == 2 && after.marks[1].empty_properties
+    let isolated = leaf.isolated(after.marks[1])?
+    assert isolated.style.stroke_alpha == 0.5 && isolated.style.fill == a.style.fill
+    assert after.paths.first()?.calls[0].resource != after.paths.last()?.calls[0].resource
+}
+
+test "capture applies the active clip to stroke bounds and rejects mixed content" {
+    let doc = open(linked("/Figure /R BDC q 10 10 80 80 re W n /Frame Do Q EMC"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    let _ = page.capture()?
+    let _ = page.sample(0, .Some(4.0))?
+    let bad = open(linked("/Figure /R BDC BT ET /Frame Do EMC"))?
+    defer bad.close()
+    let copy = bad.draft()?
+    let leaves = copy.pages()
+    let leaf = leaves.first()?
+    assert (try leaf.capture()) is .Err(.Unsupported { .. })
+}

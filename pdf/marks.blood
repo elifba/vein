@@ -171,8 +171,12 @@ priv fn end_mark(mut trace: Trace, end: u64, st: WalkState) fails { Error } {
 }
 
 pub fn EditPage.content(mut page: EditPage, limits: ContentLimits = ContentLimits {}) -> Content fails { Error } {
+    read_content(mut page, limits, false)?
+}
+
+priv fn read_content(mut page: EditPage, limits: ContentLimits, capture: bool) -> Content fails { Error } {
     let slot = page.work[0].order[page.offset]
-    let trace = trace_page(page.work[0].graph, slot, true, limits) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let trace = trace_page(page.work[0].graph, slot, true, limits, capture) catch { e => fail at_page(e, page.offset.to_i64()) }
     let bytes = std.num.min<u64>(limits.bytes, pdf.MAX_STREAM_DECODE) - trace.remaining
     let paths = Paths {
         chains: std.mem.take(mut trace.chains), rows: std.mem.take(mut trace.rows),
