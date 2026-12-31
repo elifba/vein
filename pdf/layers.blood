@@ -1,0 +1,153 @@
+namespace x.pdf
+
+/// A Form invocation. Clip quadrilaterals use the enclosing coordinate system.
+pub struct Layer {
+    pub form: Form,
+    pub transform: Matrix = Matrix {},
+    pub clips: Vec<[f64; 8]> = [],
+    pub marker: str = "",
+}
+
+priv fn form_dictionary(mut g: Graph, bounds: Rect, resources: u64) -> u64 fails { Error } {
+    let bbox = box_node(mut g, bounds)?
+    let subtype = add(mut g, .Name("Form"))
+    let kind = add(mut g, .Name("XObject"))
+    add(mut g, .Dict([
+        Field { key: "Type", value: kind }, Field { key: "Subtype", value: subtype },
+        Field { key: "BBox", value: bbox }, Field { key: "Resources", value: resources },
+    ]))
+}
+
+priv fn page_form(mut g: Graph, leaf: u64, bounds: Rect, ungroup: bool) -> u64 fails { Error } {
+    let resources = inherited(g, leaf, "Resources")?
+    if resources == 0 { resources = add(mut g, .Dict([])) }
+    expect_dict(g, resources, "invalid page resources")?
+    let dict = form_dictionary(mut g, bounds, resources)?
+    let group = lookup(g, leaf, "Group")
+    if group != 0 {
+        if ungroup {
+            let isolated = lookup(g, group, "I")
+            if !named(g, lookup(g, group, "S"), "Transparency") || !named(g, lookup(g, group, "CS"), "DeviceRGB") ||
+                isolated == 0 || !flag(g, isolated)? || lookup(g, group, "K") != 0 { fail unsupported("page group") }
+        } else {
+            put(mut g, dict, "Group", group)?
+        }
+    }
+    let stream_id = lookup(g, leaf, "Contents")
+    if stream_id == 0 { return stream(mut g, dict, [])? }
+    if g.nodes[stream_id] is .List(ids) {
+        if ids.len() != 1 { fail unsupported("multiple page streams in a Form") }
+        stream_id = ids[0]
+    }
+    if lookup(g, stream_id, "F") != 0 { fail unsupported("external stream data") }
+    for key in ["Filter", "DecodeParms"] {
+        let value = lookup(g, stream_id, key)
+        if value != 0 { put(mut g, dict, key, value)? }
+    }
+    // Imported stream bytes stay in the shared source buffer until edited.
+    let .Stream { data: .Source { start, len }, .. } = g.nodes[stream_id] else { fail invalid("invalid page stream") }
+    indirect(mut g, .Stream { dict, data: .Source { start, len } })
+}
+
+/// Import unrotated page artwork in default user space. Page annotations are excluded.
+/// Set ungroup only when the producer added an isolated RGB group around each fragment.
+pub fn Draft.import_forms(mut draft: Draft, doc: Document, ungroup: bool = false) -> Vec<Form> fails { Error } {
+    let source = editable(doc)?
+    if lookup(source, source.root, "StructTreeRoot") != 0 { fail unsupported("tagged page artwork") }
+    let forms: Vec<Form> = Vec.with_capacity(source.leaves.len())
+    let offset = draft.work[0].graph.nodes.len() - 1
+    let pages = doc.pages()
+    for i in 0..source.leaves.len() {
+        let page = pages.get(i.to_i64())?
+        if page.rotation() != 0 || page.user_unit() != 1.0 { fail unsupported("transformed page artwork") }
+        let leaf = source.leaves[i]
+        let node = page_form(mut source, leaf, page.crop_box(), ungroup) catch { e => fail at_page(e, i.to_i64()) }
+        forms.push(Form { owner: draft.work[0].id, node: node + offset })
+    }
+    graft(mut draft.work[0].graph, move source)?
+    move forms
+}
+
+priv fn simple_name(key: str) fails { Error } {
+    if key.len() == 0 || key.len() > 127 { fail request("marker length") }
+    for c: u32 in key.chars() {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { continue }
+        fail request("unsafe marker name")
+    }
+}
+
+priv fn draw_layer(mut out: std.bytes.Bytes, layer: Layer, name: str) fails { Error } {
+    if layer.marker != "" { out.push_str("/Figure /${layer.marker} BDC\n") }
+    out.push_str("q ")
+    for quad in layer.clips {
+        for i in 0..4 {
+            out.push_str(decimal(quad[2 * i])?)
+            out.push_byte(' ')
+            out.push_str(decimal(quad[2 * i + 1])?)
+            out.push_str(if i == 0 { " m " } else { " l " })
+        }
+        out.push_str("h W n\n")
+        if out.len() > pdf.MAX_STREAM_DECODE { fail limit("layer clips") }
+    }
+    let m = layer.transform
+    if m != (Matrix {}) {
+        for n in [m.a, m.b, m.c, m.d, m.e, m.f] {
+            out.push_str(decimal(n)?)
+            out.push_byte(' ')
+        }
+        out.push_str("cm ")
+    }
+    out.push_str("/$name Do Q\n")
+    if layer.marker != "" { out.push_str("EMC\n") }
+}
+
+priv fn layer_content(mut work: Work, layers: [Layer]) -> (u64, Vec<u8>) fails { Error } {
+    if layers.len() > 65_536 { fail limit("layer count") }
+    let objects: Vec<Field> = []
+    let properties: Vec<Field> = []
+    let resources: Vec<Field> = []
+    let names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let markers: std.BTreeSet<str> = std.BTreeSet.new()
+    let out = std.bytes.Bytes.new()
+    for layer in layers {
+        if layer.form.owner != work.id { fail request("foreign Form") }
+        let id = layer.form.node
+        let key = if names.get_cloned(id) is .Some(value) { move value } else {
+            let name = "T${objects.len()}"
+            names.insert(id, name.clone())
+            objects.push(Field { key: name.clone(), value: id })
+            move name
+        }
+        if layer.marker != "" {
+            simple_name(layer.marker)?
+            if !markers.insert(layer.marker.clone()) { fail request("duplicate layer marker") }
+            properties.push(Field { key: layer.marker.clone(), value: add(mut work.graph, .Dict([])) })
+        }
+        draw_layer(mut out, layer, key)?
+        if out.len() > pdf.MAX_STREAM_DECODE { fail limit("layer content") }
+    }
+    if objects.len() > 0 { resources.push(Field { key: "XObject", value: add(mut work.graph, .Dict(move objects)) }) }
+    if properties.len() > 0 { resources.push(Field { key: "Properties", value: add(mut work.graph, .Dict(move properties)) }) }
+    (add(mut work.graph, .Dict(move resources)), out.into_vec())
+}
+
+/// Assemble reusable artwork without adding a transparency group.
+pub fn Draft.group(mut draft: Draft, bounds: Rect, layers: [Layer]) -> Form fails { Error } {
+    let (resources, content) = layer_content(mut draft.work[0], layers)?
+    let dict = form_dictionary(mut draft.work[0].graph, bounds, resources)?
+    let node = stream(mut draft.work[0].graph, dict, move content)?
+    Form { owner: draft.work[0].id, node }
+}
+
+/// Append one page with the supplied Forms in paint order, in points.
+pub fn EditPages.add_layers(mut pages: EditPages, size: Size, layers: [Layer]) -> EditPage from { pages } fails { Error } {
+    if size.width > 14400.0 || size.height > 14400.0 { fail unsupported("layer page requires scaled units") }
+    let (resources, content) = layer_content(mut pages.work[0], layers)?
+    let dict = add(mut pages.work[0].graph, .Dict([]))
+    let node = stream(mut pages.work[0].graph, dict, move content)?
+    blank(mut pages.work[0], size)?
+    let page = pages.work[0].graph.leaves[pages.work[0].graph.leaves.len() - 1]
+    put(mut pages.work[0].graph, page, "Resources", resources)?
+    put(mut pages.work[0].graph, page, "Contents", node)?
+    pages.last()?
+}

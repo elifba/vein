@@ -21,11 +21,7 @@ priv fn shifted(id: u64, base: u64) -> u64 { if id == 0 { 0 } else { id + base }
 // Each import has its own identity, including pages referenced only by a link.
 priv fn join(mut g: Graph, move source: Graph) fails { Error } {
     let offset = g.nodes.len() - 1
-    let shared = g.backing.len() == source.backing.len() && std.bytes.eq(g.backing.view_of(), source.backing.view_of())
-    let bytes = if shared { 0u64 } else { g.backing.len() }
-    if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
-        source.backing.len() > pdf.MAX_FILE_SIZE - bytes ||
-        source.leaves.len() > pdf.MAX_PAGES - g.leaves.len() { fail limit("combined document") }
+    if source.leaves.len() > pdf.MAX_PAGES - g.leaves.len() { fail limit("combined page count") }
     if lookup(source, source.root, "StructTreeRoot") != 0 { fail unsupported("copying tagged pages") }
     let form = if has_form_fields(source)? { lookup(source, source.root, "AcroForm") } else { 0u64 }
     if lookup(source, form, "XFA") != 0 { fail unsupported("copying XFA fields") }
@@ -60,6 +56,20 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
         if lookup(g, first, "Kids") != 0 { fail unsupported("nested page label tree") }
         let _ = items(g, lookup(g, first, "Nums"))?
     }
+    let leaves = std.mem.take(mut source.leaves)
+    graft(mut g, move source)?
+    for leaf in leaves { g.leaves.push(leaf + offset) }
+    if form != 0 { merge_fields(mut g, form + offset)? }
+    append_labels(mut g, old_count, rules.view_of())?
+}
+
+// Only references within the incoming graph are rebased. The caller chooses its roots.
+priv fn graft(mut g: Graph, move source: Graph) fails { Error } {
+    let offset = g.nodes.len() - 1
+    let shared = g.backing.len() == source.backing.len() && std.bytes.eq(g.backing.view_of(), source.backing.view_of())
+    let bytes = if shared { 0u64 } else { g.backing.len() }
+    if offset >= pdf.MAX_XREF_SIZE || source.nodes.len() > pdf.MAX_XREF_SIZE - offset ||
+        source.backing.len() > pdf.MAX_FILE_SIZE - bytes { fail limit("combined document") }
     for i in 1..source.nodes.len() {
         let v = std.mem.replace(mut source.nodes[i], .Null)
         let mapped: Value = match move v {
@@ -88,13 +98,10 @@ priv fn join(mut g: Graph, move source: Graph) fails { Error } {
     } else if !shared {
         g.backing.push_bytes(source.backing.view_of())
     }
-    for leaf in source.leaves { g.leaves.push(leaf + offset) }
     if source.major > g.major || (source.major == g.major && source.minor > g.minor) {
         g.major = source.major
         g.minor = source.minor
     }
-    if form != 0 { merge_fields(mut g, form + offset)? }
-    append_labels(mut g, old_count, rules.view_of())?
 }
 
 priv fn automatic_label(mut g: Graph) -> u64 {

@@ -1398,3 +1398,48 @@ test "repeated pages and separate imports have independent widgets and field tre
     assert order.len() == 4 && widgets[0] != widgets[2] && widgets[1] != widgets[3]
     assert order[0] == widgets[1] && order[1] == widgets[0] && order[2] == widgets[2] && order[3] == widgets[3]
 }
+
+test "page artwork shares nested resources across clipped placements without importing links or labels" {
+    let source = open(linked())?
+    defer source.close()
+    let draft = new()
+    let forms = draft.import_forms(source)?
+    let rect = Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 200.0 }
+    let tile = draft.group(rect, [Layer { form: forms[1] }])?
+    let crop: [f64; 8] = [100.0, 0.0, 200.0, 0.0, 200.0, 200.0, 100.0, 200.0]
+    let pages = draft.pages()
+    let _ = pages.add_layers(Size { width: 200.0, height: 200.0 }, [
+        Layer { form: tile, marker: "left" },
+        Layer { form: tile, marker: "right", transform: Matrix { e: 100.0 }, clips: [crop] },
+    ])?
+    let doc = draft.finish()?
+    defer doc.close()
+    let g = editable(doc)?
+    assert g.leaves.len() == 1 && lookup(g, g.root, "PageLabels") == 0 && lookup(g, g.leaves[0], "Annots") == 0
+    let copy = doc.draft()?
+    let leaves = copy.pages()
+    let page = leaves.first()?
+    let content = page.content()?
+    assert content.marks.len() == 2 && content.marks[1].empty_properties && content.marks[1].property == "right"
+    let paths = content.paths
+    assert paths.len() == 2
+    let last = paths.last()?
+    assert last.calls.len() == 3 && last.calls[0].occurrence == 1 && last.calls[2].resource == "Frame"
+    let (matrix, _) = page.geometry(1)?
+    assert matrix.e == 100.0 && matrix.f == 0.0
+}
+
+test "layer markers cannot inject commands or refer to foreign drafts" {
+    let doc = open(linked())?
+    defer doc.close()
+    let draft = new()
+    let forms = draft.import_forms(doc)?
+    let pages = draft.pages()
+    let size = Size { width: 100.0, height: 100.0 }
+    assert (try pages.add_layers(size, [Layer { form: forms[0], marker: "a/B" }])) is .Err(_)
+    assert (try pages.add_layers(size, [Layer { form: forms[0], marker: "a" }, Layer { form: forms[0], marker: "a" }])) is .Err(_)
+    assert pages.len() == 0
+    let other = new()
+    let foreign = other.pages()
+    assert (try foreign.add_layers(size, [Layer { form: forms[0] }])) is .Err(_)
+}

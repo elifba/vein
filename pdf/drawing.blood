@@ -83,14 +83,8 @@ pub fn Draft.add_form(mut draft: Draft, move drawing: Drawing) -> Form fails { E
     let trace = empty_trace()
     walk_bytes(draft.work[0].graph, mut trace, 0, 0, std.u64.MAX, "", NO_SPAN, "", commands.into_vec(), true)?
     let content = std.mem.take(mut trace.frames[0].bytes)
-    let bbox = box_node(mut draft.work[0].graph, bounds)?
-    let subtype = add(mut draft.work[0].graph, .Name("Form"))
-    let kind = add(mut draft.work[0].graph, .Name("XObject"))
     let resources = add(mut draft.work[0].graph, .Dict([]))
-    let dict = add(mut draft.work[0].graph, .Dict([
-        Field { key: "Type", value: kind }, Field { key: "Subtype", value: subtype },
-        Field { key: "BBox", value: bbox }, Field { key: "Resources", value: resources },
-    ]))
+    let dict = form_dictionary(mut draft.work[0].graph, bounds, resources)?
     let node = stream(mut draft.work[0].graph, dict, move content)?
     Form { owner: draft.work[0].id, node }
 }
