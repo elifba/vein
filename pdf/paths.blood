@@ -107,6 +107,7 @@ priv struct Trace {
     priv dict_cache: std.BTreeMap<u64, Vec<u64>>,
     priv inf_scratch: std.compress.deflate.InflateScratch,
     priv remaining: u64,
+    priv limits: ContentLimits = ContentLimits {},
     priv visits: u64,
 }
 
@@ -574,8 +575,9 @@ priv fn walk_stream(
     g: Graph, mut trace: Trace, stream_id: u64, resources: u64, parent: u64, move name: str, call: Span,
     move outer_marker: str,
 ) fails { Error } {
-    if trace.path.len() > pdf.MAX_DEPTH || trace.frames.len() >= 65_536 { fail limit("Form traversal") }
-    let bytes = decoded_with(g, stream_id, trace.remaining, mut trace.inf_scratch)?
+    if trace.path.len() > pdf.MAX_DEPTH || trace.frames.len() >= trace.limits.frames { fail limit("Form traversal") }
+    let budget = std.num.min<u64>(trace.remaining, trace.limits.stream)
+    let bytes = decoded_with(g, stream_id, budget, mut trace.inf_scratch)?
     trace.remaining -= bytes.len()
     walk_bytes(g, mut trace, stream_id, resources, parent, move name, call, move outer_marker, move bytes)?
 }
@@ -590,11 +592,17 @@ priv fn empty_trace() -> Trace {
     }
 }
 
-priv fn trace_page(g: Graph, slot: Slot, inspect: bool = false) -> Trace fails { Error } {
+priv fn trace_page(
+    g: Graph, slot: Slot, inspect: bool = false, limits: ContentLimits = ContentLimits {},
+) -> Trace fails { Error } {
     let leaf = if slot.page == 0 { g.leaves[slot.source] } else { slot.page }
     let resources = inherited(g, leaf, "Resources")?
     let contents = lookup(g, leaf, "Contents")
     let trace = empty_trace()
+    trace.limits = limits
+    trace.remaining = std.num.min<u64>(trace.remaining, limits.bytes)
+    trace.limits.frames = std.num.min<u64>(limits.frames, 65_536)
+    if trace.limits.frames == 0 { fail limit("Form traversal") }
     if inspect {
         trace.inspect = true
         trace.calls.push(FormCall { parent: 0, resource: "", inherited: false })
@@ -615,7 +623,8 @@ priv fn trace_page(g: Graph, slot: Slot, inspect: bool = false) -> Trace fails {
                         trace.remaining -= 1
                         combined.push('\n')
                     }
-                    let chunk = decoded_with(g, ids[i], trace.remaining, mut trace.inf_scratch)?
+                    let budget = std.num.min<u64>(trace.remaining, limits.stream)
+                    let chunk = decoded_with(g, ids[i], budget, mut trace.inf_scratch)?
                     trace.remaining -= chunk.len()
                     combined.append_move(move chunk)
                 }

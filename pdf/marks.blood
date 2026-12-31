@@ -38,7 +38,16 @@ pub struct FormCall {
 }
 
 /// Preorder ranges are half-open. Frame zero is the page.
+@derive(Copy)
+pub struct ContentLimits {
+    pub bytes: u64 = pdf.MAX_STREAM_DECODE,
+    pub stream: u64 = pdf.MAX_STREAM_DECODE,
+    pub frames: u64 = 65_536,
+}
+
 pub struct Content {
+    /// Bytes charged for decoded content and expanded resource names.
+    pub bytes: u64,
     pub marks: Vec<Mark>,
     pub frames: Vec<FormCall>,
     pub paths: Paths,
@@ -161,9 +170,10 @@ priv fn end_mark(mut trace: Trace, end: u64, st: WalkState) fails { Error } {
     trace.marks[i].end = end
 }
 
-pub fn EditPage.content(mut page: EditPage) -> Content fails { Error } {
+pub fn EditPage.content(mut page: EditPage, limits: ContentLimits = ContentLimits {}) -> Content fails { Error } {
     let slot = page.work[0].order[page.offset]
-    let trace = trace_page(page.work[0].graph, slot, true) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let trace = trace_page(page.work[0].graph, slot, true, limits) catch { e => fail at_page(e, page.offset.to_i64()) }
+    let bytes = std.num.min<u64>(limits.bytes, pdf.MAX_STREAM_DECODE) - trace.remaining
     let paths = Paths {
         chains: std.mem.take(mut trace.chains), rows: std.mem.take(mut trace.rows),
         page: slot.occurrence, revision: slot.revision, cursor: 0,
@@ -171,7 +181,7 @@ pub fn EditPage.content(mut page: EditPage) -> Content fails { Error } {
     let marks = std.mem.take(mut trace.marks)
     let frames = std.mem.take(mut trace.calls)
     page.trace = .Some(move trace)
-    Content { marks: move marks, frames: move frames, paths: move paths }
+    Content { bytes, marks: move marks, frames: move frames, paths: move paths }
 }
 
 @derive(Copy)

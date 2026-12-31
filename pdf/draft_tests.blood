@@ -1149,6 +1149,19 @@ test "content inspection checks unused resource maps on nested Forms" {
     assert (try page.content()) is .Err(.Invalid { .. })
 }
 
+test "content limits apply before the next Form or stream is decoded" {
+    let doc = open(marked_form("q Q"))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let pages = draft.pages()
+    let page = pages.first()?
+    assert (try page.content(ContentLimits { stream: 3 })) is .Err(.Limit { .. })
+    assert (try page.content(ContentLimits { frames: 2 })) is .Err(.Limit { .. })
+    let all = page.content(ContentLimits { frames: 3 })?
+    assert all.bytes > 6 && all.frames.len() == 3
+    assert (try page.content(ContentLimits { bytes: all.bytes - 1 })) is .Err(.Limit { .. })
+}
+
 test "marked content retains nested ranges and transforms per invocation" {
     let doc = open(marked_form("/Figure /Ink BDC q .1 w 0 G .1 .2 .3 rg /A gs 0 0 m 5 6 l s Q EMC"))?
     defer doc.close()
@@ -1285,6 +1298,26 @@ test "attachment pruning retains other references and rejects work over budget" 
     let result = draft.finish()?
     defer result.close()
     assert result.attachments()?.names() == ["kept"]
+}
+
+test "attachment cleanup counts repeated scalar references before expanding the work list" {
+    let doc = open(one_page(""))?
+    defer doc.close()
+    let draft = doc.draft()?
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = names.insert("preview")
+    let edit = draft.attachments()
+    edit.add("preview", "image/png", std.bytes.Bytes.from_vec([1u8]))?
+    let root = draft.work[0].graph.root
+    let scalar = add(mut draft.work[0].graph, .Scalar("0"))
+    let dense = add(mut draft.work[0].graph, .List(Vec.filled(4_194_304, scalar)))
+    put(mut draft.work[0].graph, root, "Dense", dense)?
+    let files = draft.attachments()
+    assert (try files.prune(names, 4_194_304)) is .Err(.Limit { .. })
+    put(mut draft.work[0].graph, root, "Dense", 0)?
+    let result = draft.finish()?
+    defer result.close()
+    assert result.attachments()?.names() == ["preview"]
 }
 
 test "label lookup keeps empty prefixes and distinguishes a missing first rule" {

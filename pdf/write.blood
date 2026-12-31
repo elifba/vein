@@ -253,6 +253,11 @@ priv fn decoded_with(
         if !(g.nodes[parm] is .Dict(_)) { fail invalid("invalid DecodeParms") }
         let pred = lookup(g, parm, "Predictor")
         if pred != 0 && unsigned(g, pred)? != 1 {
+            // PNG prediction needs the previous row and the current row.
+            for key in ["Columns", "Colors", "BitsPerComponent"] {
+                let value = lookup(g, parm, key)
+                if value != 0 && unsigned(g, value)? > budget / 2 { fail limit("predictor dimensions") }
+            }
             fail unsupported("stream filter or predictor")
         }
     }
