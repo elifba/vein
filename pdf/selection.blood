@@ -29,13 +29,17 @@ priv fn lost_target(g: Graph, id: u64, retained: Set<u64>) -> bool fails { Error
     !retained.contains(dest[0])
 }
 
-priv fn copy_annotations(mut g: Graph, page: u64, source: u64, retained: Set<u64>) fails { Error } {
+priv fn copy_annotations(mut g: Graph, page: u64, source: u64, retained: Set<u64>, repeated: bool) fails { Error } {
     let annots = lookup(g, source, "Annots")
     if annots == 0 { return }
     let original = items(g, annots)?.to_vec()
     let copies: Vec<u64> = Vec.with_capacity(original.len())
     for annotation in original {
         let kind = lookup(g, annotation, "Subtype")
+        if !repeated && named(g, kind, "Widget") {
+            copies.push(annotation)
+            continue
+        }
         if !named(g, kind, "Link") { fail unsupported("copying non-link annotations") }
         let copy = copy_dict(mut g, annotation)?
         g.indirect[copy] = 1
@@ -134,8 +138,10 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
     let retained: Set<u64> = Set.new()
     if reorder {
         for slot in order { let _ = retained.insert(g.leaves[slot.source]) }
-        if has_form_fields(g)? || lookup(g, g.root, "StructTreeRoot") != 0 {
-            fail unsupported("reordering fields or tagged pages")
+        if lookup(g, g.root, "StructTreeRoot") != 0 { fail unsupported("reordering tagged pages") }
+        if has_form_fields(g)? {
+            if retained.len() != order.len() { fail unsupported("duplicating form fields") }
+            prune_fields(mut g, order)?
         }
         remap_labels(mut g, order)?
         if destinations.len() == 0 { prune_destinations(mut g, retained)? }
@@ -164,7 +170,7 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
         }
         if reorder {
             put(mut g, page, "Parent", tree) catch { e => fail at_page(e, pos) }
-            copy_annotations(mut g, page, old, retained) catch { e => fail at_page(e, pos) }
+            copy_annotations(mut g, page, old, retained, retained.len() != order.len()) catch { e => fail at_page(e, pos) }
         }
         pages.push(page)
         if first[slot.source] == 0 { first[slot.source] = page }
@@ -182,7 +188,8 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
     // Old references in destinations point at the first surviving occurrence.
     for i in 0..g.leaves.len() {
         let old = g.leaves[i]
-        if first[i] != old { g.nodes[old] = .Alias(first[i]) }
+        if first[i] == 0 { g.nodes[old] = .Null }
+        else if first[i] != old { g.nodes[old] = .Alias(first[i]) }
     }
     if reorder {
         clear_inherited(mut g, tree)?

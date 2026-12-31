@@ -1,0 +1,62 @@
+namespace x.pdf
+
+priv struct FieldSelection {
+    priv widgets: Set<u64> = Set.new(),
+    priv visited: Set<u64> = Set.new(),
+    priv live: Set<u64> = Set.new(),
+    priv remaining: u64 = 65_536,
+}
+
+priv fn filter_fields(mut g: Graph, list: u64, mut selection: FieldSelection, depth: u64) -> u64 fails { Error } {
+    if depth > 32 { fail limit("field depth") }
+    let refs = items(g, list)?
+    if refs.len() > selection.remaining { fail limit("field count") }
+    selection.remaining -= refs.len()
+    let fields = refs.to_vec()
+    let keep: Vec<u64> = []
+    for field in fields {
+        if !selection.visited.insert(field) { fail invalid("repeated form field") }
+        expect_dict(g, field, "form field")?
+        let kids = lookup(g, field, "Kids")
+        if kids == 0 {
+            if !selection.widgets.contains(field) { continue }
+        } else {
+            let children = filter_fields(mut g, kids, mut selection, depth + 1)?
+            if children == 0 { continue }
+            put(mut g, field, "Kids", children)?
+        }
+        let _ = selection.live.insert(field)
+        keep.push(field)
+    }
+    if keep.len() == 0 { return 0 }
+    add(mut g, .List(move keep))
+}
+
+priv fn prune_fields(mut g: Graph, order: [Slot]) fails { Error } {
+    let form = lookup(g, g.root, "AcroForm")
+    if lookup(g, form, "XFA") != 0 { fail unsupported("reordering XFA pages") }
+    let selection = FieldSelection {}
+    for slot in order {
+        let annots = lookup(g, g.leaves[slot.source], "Annots")
+        if annots == 0 { continue }
+        let refs = items(g, annots)?
+        if refs.len() > selection.remaining { fail limit("widget references") }
+        selection.remaining -= refs.len()
+        for item in refs {
+            if named(g, lookup(g, item, "Subtype"), "Widget") { let _ = selection.widgets.insert(item) }
+        }
+    }
+    let fields = lookup(g, form, "Fields")
+    let kept = filter_fields(mut g, fields, mut selection, 0)?
+    let list = if kept == 0 { add(mut g, .List([])) } else { kept }
+    put(mut g, form, "Fields", list)?
+    let order_id = lookup(g, form, "CO")
+    if order_id != 0 {
+        let refs = items(g, order_id)?
+        if refs.len() > selection.remaining { fail limit("field calculation order") }
+        let live: Vec<u64> = []
+        for field in refs { if selection.live.contains(field) { live.push(field) } }
+        let calc = add(mut g, .List(move live))
+        put(mut g, form, "CO", calc)?
+    }
+}

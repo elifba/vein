@@ -389,9 +389,22 @@ pub fn EditAttachments.add(mut files: EditAttachments, name: str, media_type: st
     files.work[0].keep_original = false
 }
 
-pub fn EditAttachments.remove(mut files: EditAttachments, name: str) fails { Error } {
+priv fn detach_file(mut g: Graph, spec: u64) fails { Error } {
+    let catalog = g.root
+    let associations = lookup(g, catalog, "AF")
+    if associations == 0 { return }
+    let keep: Vec<u64> = []
+    let original = items(g, associations)?
+    for item in original { if item != spec { keep.push(item) } }
+    if keep.len() == original.len() { return }
+    let id = if keep.len() == 0 { 0u64 } else { add(mut g, .List(move keep)) }
+    put(mut g, catalog, "AF", id)?
+}
+
+pub fn EditAttachments.remove(mut files: EditAttachments, name: str, detach: bool = false) fails { Error } {
     let pairs = directory(files.work[0].graph)?
     let index = file_position(files.work[0].graph, pairs, name)?
+    if detach { detach_file(mut files.work[0].graph, pairs[index + 1])? }
     let _ = pairs.try_remove(index + 1)
     let _ = pairs.try_remove(index)
     set_directory(mut files.work[0].graph, move pairs)?

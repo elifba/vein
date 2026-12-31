@@ -100,8 +100,9 @@ changes. The writer can share identical edits to repeated calls of one untagged 
   unsupported.
 - The signature scan visits the reader's cross-reference table, including gaps. On sparse files, the reader can cache
   one null per missing slot. The trailer's declared size alone does not determine the scan length.
-- Page selection supports link annotations and flat page labels. It rejects tagged pages, forms with fields and
-  unsupported annotation types. Links to surviving pages target their first copy.
+- Page selection supports links and flat page labels. A selection without repeated pages retains form widgets, their
+  field hierarchy and calculation order. Duplicating fields, selecting tagged pages and reordering XFA pages fail. Links
+  to surviving pages target their first copy. Other references to removed pages resolve to null.
 - Each import checks and retains a source graph until the draft finishes. Group pages from one source in one call. The
   writer omits unreachable objects. New Forms accept numeric path, clipping, color and transform commands without
   external resources. Reuse a Form only in the draft that created it.

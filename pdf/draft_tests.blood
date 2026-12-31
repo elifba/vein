@@ -1291,3 +1291,27 @@ test "label lookup keeps empty prefixes and distinguishes a missing first rule" 
     assert label_number("r", 49, 8)? == "xlix"
     assert label_number("A", 27, 8)? == "AA"
 }
+
+test "page removal filters nested fields and their calculation order" {
+    let source = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /CO [7 0 R 6 0 R] >> >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /Resources << >> /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R] >>",
+        "<< /FT /Tx /T (Group) /Kids [6 0 R 7 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /T (A) /Parent 5 0 R /P 3 0 R /Rect [0 0 5 5] >>",
+        "<< /Type /Annot /Subtype /Widget /T (B) /Parent 5 0 R /P 4 0 R /Rect [0 0 5 5] >>",
+    ]))?
+    defer source.close()
+    let draft = source.select([1])?
+    let output = draft.finish()?
+    defer output.close()
+    let g = editable(output)?
+    let form = lookup(g, g.root, "AcroForm")
+    let group = items(g, lookup(g, form, "Fields"))?[0]
+    let children = items(g, lookup(g, group, "Kids"))?
+    let order = items(g, lookup(g, form, "CO"))?
+    assert children.len() == 1 && order.len() == 1 && children[0] == order[0]
+    assert lookup(g, children[0], "P") == g.leaves[0]
+    assert items(g, lookup(g, g.leaves[0], "Annots"))?[0] == children[0]
+}
