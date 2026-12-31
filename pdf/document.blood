@@ -2,6 +2,8 @@ namespace x.pdf
 
 /// An immutable input. Consume it with close or into_bytes.
 pub linear struct Document {
+    /// Visits to form fields while creating this document, including page selection.
+    pub field_visits: u64,
     priv source: std.bytes.Bytes,
     priv version: Version,
     priv index: Vec<pdf.PageInfo>,
@@ -28,15 +30,15 @@ priv fn failure(e: pdf.Error, page: Option<i64>) -> Error {
 }
 
 /// Validate the page tree once. The cache holds parsed objects, never edits.
-pub fn open(move bytes: std.bytes.Bytes) -> Document fails { Error } {
+pub fn open(move bytes: std.bytes.Bytes, max_field_visits: u64 = MAX_FIELD_VISITS) -> Document fails { Error } {
     let data = bytes.view_of()
     let doc = pdf.parse_doc(data) catch { e => fail failure(e, .None) }
     let index = pdf.collect_pages_strict(data, mut doc) catch { e => fail failure(e, .None) }
     let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
-    check_signatures(data, mut doc, root)?
+    let field_visits = check_signatures(data, mut doc, root, std.num.min<u64>(MAX_FIELD_VISITS, max_field_visits))?
     let version = effective_version(data, mut doc, root)?
-    Document { source: move bytes, version, index: move index, cache: Mutex.new(move doc) }
+    Document { field_visits, source: move bytes, version, index: move index, cache: Mutex.new(move doc) }
 }
 
 priv fn at_page(e: Error, page: i64) -> Error {
@@ -90,7 +92,7 @@ pub fn Document.bytes(doc: Document) -> [u8] from { doc } {
 }
 
 pub fn Document.into_bytes(move doc: Document) -> std.bytes.Bytes {
-    let Document { source, version: _, index: _, cache } = move doc
+    let Document { source, cache, .. } = move doc
     let _ = cache.into_inner()
     move source
 }

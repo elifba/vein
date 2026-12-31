@@ -3,7 +3,7 @@ namespace x.pdf
 priv struct FieldSelection {
     priv copies: Map<u64, Vec<u64>> = Map.new(),
     priv visited: Set<u64> = Set.new(),
-    priv remaining: u64 = 65_536,
+    priv remaining: u64,
 }
 
 // Keep the original form dictionary for one instance. Combining different default
@@ -30,7 +30,7 @@ priv fn merge_fields(mut g: Graph, incoming: u64) fails { Error } {
         let existing = lookup(g, form, key)
         let values = if existing == 0 { Vec<u64>.new() } else { items(g, existing)?.to_vec() }
         let refs = items(g, extra)?
-        if values.len() + refs.len() > 65_536 { fail limit("merged field count") }
+        if values.len() + refs.len() > MAX_FIELD_VISITS { fail limit("merged field count") }
         for item in refs { values.push(item) }
         let list = add(mut g, .List(move values))
         put(mut g, form, key, list)?
@@ -121,6 +121,7 @@ priv fn prune_fields(mut g: Graph, mut selection: FieldSelection) fails { Error 
     if order_id != 0 {
         let refs = items(g, order_id)?
         if refs.len() > selection.remaining { fail limit("field calculation order") }
+        selection.remaining -= refs.len()
         let live: Vec<u64> = []
         for field in refs {
             if selection.copies.get_view(field) is .Some(copies) {
@@ -128,6 +129,7 @@ priv fn prune_fields(mut g: Graph, mut selection: FieldSelection) fails { Error 
                 for copy in copies { live.push(copy) }
             }
         }
+        selection.remaining -= live.len()
         let calc = add(mut g, .List(move live))
         put(mut g, form, "CO", calc)?
     }

@@ -137,7 +137,9 @@ priv fn remap_labels(mut g: Graph, order: [Slot]) fails { Error } {
     put(mut g, labels, "Nums", list)?
 }
 
-priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Destination]) fails { Error } {
+priv fn arrange(
+    mut g: Graph, order: [Slot], reorder: bool, destinations: [Destination], mut fields: FieldSelection,
+) fails { Error } {
     let tree = lookup(g, g.root, "Pages")
     let retained: Set<u64> = Set.new()
     if reorder {
@@ -147,7 +149,6 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
         if destinations.len() == 0 { prune_destinations(mut g, retained)? }
     }
     let pages: Vec<u64> = Vec.with_capacity(order.len())
-    let fields = FieldSelection {}
     let first: Vec<u64> = Vec.filled(g.leaves.len(), 0)
     let all_detached = true
     for i in 0..order.len() {
@@ -219,8 +220,8 @@ priv fn arrange(mut g: Graph, order: [Slot], reorder: bool, destinations: [Desti
     }
 }
 
-priv fn checked(move data: std.bytes.Bytes, count: u64) -> Document fails { Error } {
-    let result = open(move data)?
+priv fn checked(move data: std.bytes.Bytes, count: u64, remaining: u64) -> Document fails { Error } {
+    let result = open(move data, remaining)?
     errdefer result.close()
     let pages = result.pages()
     if pages.len() != count { fail invalid("unexpected output page count") }
@@ -233,18 +234,22 @@ priv fn checked(move data: std.bytes.Bytes, count: u64) -> Document fails { Erro
     result
 }
 
-pub fn Draft.finish(move draft: Draft) -> Document fails { Error } {
+pub fn Draft.finish(move draft: Draft, max_field_visits: u64 = MAX_FIELD_VISITS) -> Document fails { Error } {
     let count = draft.work[0].order.len()
     if count == 0 { fail request("empty output document") }
     let n = draft.work[0].graph.leaves.len()
     let identity = unchanged(draft.work[0], n)
     if identity {
         let original = std.mem.replace(mut draft.work[0].graph.backing, std.bytes.Bytes.new())
-        return checked(move original, count)?
+        return checked(move original, count, max_field_visits)?
     }
     let reorder = draft.work[0].composed || !same_order(draft.work[0], n)
     let order = std.mem.take(mut draft.work[0].order)
     let destinations = std.mem.take(mut draft.work[0].destinations)
-    arrange(mut draft.work[0].graph, order.view_of(), reorder, destinations.view_of())?
-    checked(serialize(draft.work[0].graph)?, count)?
+    let visits = std.num.min<u64>(MAX_FIELD_VISITS, max_field_visits)
+    let fields = FieldSelection { remaining: visits }
+    arrange(mut draft.work[0].graph, order.view_of(), reorder, destinations.view_of(), mut fields)?
+    let result = checked(serialize(draft.work[0].graph)?, count, fields.remaining)?
+    result.field_visits += visits - fields.remaining
+    result
 }

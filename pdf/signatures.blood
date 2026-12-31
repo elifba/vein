@@ -3,11 +3,11 @@ namespace x.pdf
 priv const MAX_FIELD_VISITS: u64 = 65_536
 
 // Inspect the catalog and field tree without touching page content or embedded files.
-priv fn check_signatures(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId) fails { Error } {
+priv fn check_signatures(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, visits: u64) -> u64 fails { Error } {
     if strict_doc_entry(data, mut doc, root, "Perms")? is .Some(_) {
         fail unsupported("document permissions")
     }
-    let .Some(form) = strict_doc_entry(data, mut doc, root, "AcroForm")? else { return }
+    let .Some(form) = strict_doc_entry(data, mut doc, root, "AcroForm")? else { return 0 }
     if !(pdf.arena_get(doc.arena, form) is .Dict { .. }) { fail invalid("invalid /AcroForm") }
     if strict_doc_entry(data, mut doc, form, "SigFlags")? is .Some(flags) {
         match pdf.arena_get(doc.arena, flags) {
@@ -18,19 +18,22 @@ priv fn check_signatures(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId) fails { 
     }
     if strict_doc_entry(data, mut doc, form, "Fields")? is .Some(fields) {
         let seen: Set<pdf.ObjId> = Set.new()
-        check_fields(data, mut doc, fields, mut seen, 0)?
+        check_fields(data, mut doc, fields, mut seen, 0, visits)?
+        return seen.len()
     }
+    0
 }
 
 priv fn check_fields(
-    data: [u8], mut doc: pdf.Doc, fields: pdf.ObjId, mut seen: Set<pdf.ObjId>, depth: u64,
+    data: [u8], mut doc: pdf.Doc, fields: pdf.ObjId, mut seen: Set<pdf.ObjId>, depth: u64, visits: u64,
 ) fails { Error } {
     if depth > pdf.MAX_DEPTH { fail failure(.DepthLimitExceeded, .None) }
     let .Array { start, len } = pdf.arena_get(doc.arena, fields) else {
         fail invalid("invalid field list")
     }
+    if len.to_u64() > visits - seen.len() { fail limit("form fields") }
     for i in 0..len.to_u64() {
-        if seen.len() >= MAX_FIELD_VISITS { fail limit("form fields") }
+        if seen.len() >= visits { fail limit("form fields") }
         let ref = doc.arena.items()[start.to_u64() + i]
         let field = pdf.resolve_obj(data, mut doc, ref) catch { e => fail failure(e, .None) }
         if !seen.insert(field) { fail invalid("repeated form field") }
@@ -67,7 +70,7 @@ priv fn check_fields(
             }
         }
         if strict_doc_entry(data, mut doc, field, "Kids")? is .Some(kids) {
-            check_fields(data, mut doc, kids, mut seen, depth + 1)?
+            check_fields(data, mut doc, kids, mut seen, depth + 1, visits)?
         }
     }
 }

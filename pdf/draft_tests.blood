@@ -13,6 +13,26 @@ priv fn linked(commands: str = "q /Frame Do Q") -> std.bytes.Bytes {
     ])
 }
 
+test "selection and reopening share the caller's field visit limit" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /CO [4 0 R] >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 100 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [0 0 10 10] /T (Item) /FT /Tx >>",
+    ]), 1)?
+    defer doc.close()
+    assert doc.field_visits == 1
+    let result = doc.select([0, 0])?.finish(8)?
+    assert result.field_visits == 8
+    result.close()
+    let excess = doc.select([0, 0])?.finish(7) catch {
+        Error.Limit { .. } => return
+        e => fail e
+    }
+    excess.close()
+    assert false
+}
+
 test "a repeated page keeps its own link and points to the first surviving destination" {
     let source = open(linked())?
     defer source.close()
