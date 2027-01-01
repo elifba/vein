@@ -104,6 +104,24 @@ pub fn Document.author(doc: Document) -> Option<str> fails { Error } {
     info_text(doc, "Author")?
 }
 
+priv fn decode_xmp(bytes: [u8], budget: u64) -> str fails { Error } {
+    if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        return std.bytes.to_str(bytes[3..bytes.len()]) catch { _ => fail invalid("invalid UTF-8 metadata") }
+    }
+    if bytes.len() >= 2 && ((bytes[0] == 254 && bytes[1] == 255) || (bytes[0] == 255 && bytes[1] == 254)) {
+        if bytes.len() % 2 != 0 { fail invalid("odd UTF-16 metadata length") }
+        let big = bytes[0] == 254
+        let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2 - 1)
+        for i in 1..bytes.len() / 2 {
+            units.push(if big { std.bytes.load_u16_be(bytes, 2 * i) } else { std.bytes.load_u16_le(bytes, 2 * i) })
+        }
+        let text = std.sys.utf16_slice_to_utf8(units.view_of()) catch { _ => fail invalid("invalid UTF-16 metadata") }
+        if text.len() > budget { fail limit("decoded bytes") }
+        return move text
+    }
+    std.bytes.to_str(bytes) catch { _ => fail invalid("invalid UTF-8 metadata") }
+}
+
 priv fn read_xmp(data: [u8], mut doc: pdf.Doc, budget: u64) -> Option<str> fails { Error } {
     let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
@@ -116,7 +134,7 @@ priv fn read_xmp(data: [u8], mut doc: pdf.Doc, budget: u64) -> Option<str> fails
         }
     }
     let bytes = doc_stream_bytes(data, mut doc, id, budget)?
-    .Some(std.bytes.to_str(bytes.view_of()) catch { _ => fail invalid("invalid UTF-8 metadata") })
+    .Some(decode_xmp(bytes.view_of(), budget)?)
 }
 
 /// Read the catalog XMP packet, without interpreting the XML.

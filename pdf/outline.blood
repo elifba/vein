@@ -198,13 +198,15 @@ priv fn read_headings(
         out.push(Heading { title: move title, page, depth })
         if max_entries is .Some(count) && out.len() >= count { break }
         todo.push((strict_doc_entry(data, mut doc, node, "Next")?, depth))
-        todo.push((strict_doc_entry(data, mut doc, node, "First")?, depth + 1))
+        if !tolerant || depth + 1 < pdf.MAX_DEPTH {
+            todo.push((strict_doc_entry(data, mut doc, node, "First")?, depth + 1))
+        }
     }
     out
 }
 
-/// Tolerant reads retain children of malformed titles or targets. Cycles and limits still fail.
-/// With max_entries, read only the requested prefix in preorder.
+/// Tolerant reads retain children of malformed titles or targets and skip branches deeper than 64 levels.
+/// Cycles and visit limits still fail. With max_entries, read only the requested prefix in preorder.
 pub fn Document.outline(
     doc: Document, tolerant: bool = false, max_entries: Option<u64> = .None,
 ) -> Vec<Heading> fails { Error } {

@@ -83,13 +83,14 @@ outlines or attachments from imported documents.
 
 `doc.version()` accounts for a higher catalog version. `draft.require_version(version)?` can raise the output version.
 Use `doc.title()?` and `doc.author()?` for the optional document information fields. `doc.xmp(max_bytes)?` returns the
-UTF-8 catalog metadata packet within the decoded byte limit. The caller interprets the XML.
+UTF-8 catalog metadata packet (stripping a UTF-8 BOM or decoding UTF-16 with BOM) within the byte limit. The caller
+interprets the XML.
 
 Use `doc.outline()?` for headings in preorder. Top-level headings have depth zero. A heading with no local page has
-`page: .None`. For display, `doc.outline(true)?` keeps the children of malformed titles or targets and accepts
-zero-based local page indexes. Pass an optional third argument such as `.Some(100)` to read only the first 100
-headings. Cycles and resource limits within the requested range still fail. A new bookmark follows the selected
-occurrence through a reorder. Removing that occurrence requires a new outline before finishing.
+`page: .None`. For display, `doc.outline(true)?` keeps the children of malformed titles or targets, skips branches
+deeper than 64 levels, and accepts zero-based local page indexes. Pass an optional third argument such as `.Some(100)`
+to read only the first 100 headings. Cycles and visit limits within the requested range still fail. A new bookmark
+follows the selected occurrence through a reorder. Removing that occurrence requires a new outline before finishing.
 
 Use `draft.labels(max_bytes, max_label)?` to read printed labels in draft order. Each entry is optional. Use
 `page.content()?` to inspect marked content in execution order. Each mark gives half-open ranges of nested marks, Form
@@ -111,8 +112,8 @@ changes. The writer can share identical edits to repeated calls of one untagged 
 - Each import checks and retains a source graph until the draft finishes. Group pages from one source in one call. The
   writer omits unreachable objects. New Forms accept numeric path, clipping, color and transform commands without
   external resources. Reuse a Form only in the draft that created it.
-- Title edits reject documents with XMP metadata. Outline reads resolve explicit destinations, local GoTo actions
-  and named destinations in the catalog dictionary or name tree. Replacing an outline creates fit-page destinations.
+- Title edits reject documents with XMP metadata. Outline reads resolve explicit destinations, local GoTo actions and
+  named destinations in the catalog dictionary or name tree. Replacing an outline creates fit-page destinations.
 - Paint edits support page content streams and nested Form XObjects with plain or Flate-compressed content. The
   interpreter skips unfiltered inline images with known sample sizes. Filtered inline images, incomplete paths and
   changes that need an unsupported filter fail. The interpreter does not compute the full graphics state.

@@ -317,3 +317,89 @@ test "catalog metadata must identify an XML metadata stream" {
         assert (try doc.xmp(4)) is .Err(.Malformed { .. })
     }
 }
+
+priv fn xmp_bytes_fixture(payload: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    let obj1 = "<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>"
+    let obj2 = EMPTY_TREE
+    let header = "%PDF-1.7\n"
+    let o1_off = header.len()
+    let o1 = "1 0 obj\n$obj1\nendobj\n"
+    let o2_off = o1_off + o1.len()
+    let o2 = "2 0 obj\n$obj2\nendobj\n"
+    let o3_off = o2_off + o2.len()
+    let o3_head = "3 0 obj\n<< /Type /Metadata /Subtype /XML /Length ${payload.len()} >>\nstream\n"
+    let o3_tail = "\nendstream\nendobj\n"
+    bytes.push_str(header)
+    bytes.push_str(o1)
+    bytes.push_str(o2)
+    bytes.push_str(o3_head)
+    bytes.push_bytes(payload)
+    bytes.push_str(o3_tail)
+    let start = bytes.len()
+    let xref = "xref\n0 4\n0000000000 65535 f \n"
+    for off in [o1_off, o2_off, o3_off] {
+        xref.push_u64_pad_start(off, 10, std.text.Char(48))
+        xref.push(" 00000 n \n")
+    }
+    bytes.push_str(xref)
+    bytes.push_str("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    bytes
+}
+
+test "catalog XMP strips UTF-8 BOM and decodes UTF-16 BOM within the byte limit" {
+    let utf8_bom = std.bytes.Bytes.new()
+    utf8_bom.push_bytes([0xefu8, 0xbb, 0xbf])
+    utf8_bom.push_str("<x/>")
+    let utf8_doc = open(xmp_bytes_fixture(utf8_bom.view_of()))?
+    defer utf8_doc.close()
+    assert utf8_doc.xmp(16)? == .Some("<x/>")
+
+    let utf16_be = std.bytes.Bytes.new()
+    utf16_be.push_u16_be(0xfeffu16)
+    for ch in std.bytes.of_str("<x/>") { utf16_be.push_u16_be(ch.to_u16()) }
+    let be_doc = open(xmp_bytes_fixture(utf16_be.view_of()))?
+    defer be_doc.close()
+    assert be_doc.xmp(16)? == .Some("<x/>")
+
+    let utf16_le = std.bytes.Bytes.new()
+    utf16_le.push_u16_le(0xfeffu16)
+    for ch in std.bytes.of_str("<x/>") { utf16_le.push_u16_le(ch.to_u16()) }
+    let le_doc = open(xmp_bytes_fixture(utf16_le.view_of()))?
+    defer le_doc.close()
+    assert le_doc.xmp(16)? == .Some("<x/>")
+
+    let odd = open(xmp_bytes_fixture([0xfeu8, 0xff, 0x00]))?
+    defer odd.close()
+    assert (try odd.xmp(16)) is .Err(.Malformed { .. })
+
+    let wide = std.bytes.Bytes.new()
+    wide.push_u16_be(0xfeffu16)
+    for _ in 0..3 { wide.push_u16_be(0x20acu16) }
+    let wide_doc = open(xmp_bytes_fixture(wide.view_of()))?
+    defer wide_doc.close()
+    assert (try wide_doc.xmp(8)) is .Err(.Limit { .. })
+    assert wide_doc.xmp(9)? == .Some("€€€")
+}
+
+test "tolerant outline skips branches deeper than MAX_DEPTH while keeping siblings" {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines << /First 4 0 R >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 40 40] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]
+    // Objects 4..68 form depths 0..64 (65 nested nodes); object 69 is a depth-0 sibling.
+    objects.push("<< /Title (L0) /Dest [3 0 R /Fit] /First 5 0 R /Next 69 0 R >>")
+    for i in 1..64u64 {
+        objects.push("<< /Title (L$i) /Dest [3 0 R /Fit] /First ${4 + i + 1} 0 R >>")
+    }
+    objects.push("<< /Title (L64) /Dest [3 0 R /Fit] >>")
+    objects.push("<< /Title (After) /Dest [3 0 R /Fit] >>")
+    let doc = open(fixture(objects.view_of()))?
+    defer doc.close()
+    assert (try doc.outline()) is .Err(.Limit { .. })
+    let headings = doc.outline(true)?
+    assert headings.len() == 65
+    assert headings[63].title == "L63" && headings[63].depth == 63
+    assert headings[64].title == "After" && headings[64].depth == 0
+}
