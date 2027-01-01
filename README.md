@@ -86,9 +86,10 @@ Use `doc.title()?` and `doc.author()?` for the optional document information fie
 UTF-8 catalog metadata packet within the decoded byte limit. The caller interprets the XML.
 
 Use `doc.outline()?` for headings in preorder. Top-level headings have depth zero. A heading with no local page has
-`page: .None`. For display, `doc.outline(true)?` keeps the children of malformed titles or targets. Cycles and resource
-limits still fail. A new bookmark follows the selected occurrence through a reorder. Removing that occurrence requires
-a new outline before finishing.
+`page: .None`. For display, `doc.outline(true)?` keeps the children of malformed titles or targets and accepts
+zero-based local page indexes. Pass an optional third argument such as `.Some(100)` to read only the first 100
+headings. Cycles and resource limits within the requested range still fail. A new bookmark follows the selected
+occurrence through a reorder. Removing that occurrence requires a new outline before finishing.
 
 Use `draft.labels(max_bytes, max_label)?` to read printed labels in draft order. Each entry is optional. Use
 `page.content()?` to inspect marked content in execution order. Each mark gives half-open ranges of nested marks, Form

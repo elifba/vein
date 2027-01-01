@@ -161,6 +161,8 @@ test "outline reads only navigation data and detects cycles" {
     ]))?
     defer cyclic.close()
     assert (try cyclic.outline()) is .Err(.Malformed { .. })
+    assert cyclic.outline(true, .Some(1))?.len() == 1
+    assert cyclic.outline(true, .Some(0))?.len() == 0
 }
 
 test "a catalog can raise the output version of an imported page" {
@@ -274,4 +276,44 @@ test "tolerant navigation keeps children of invalid titles and targets" {
     let headings = doc.outline(true)?
     assert headings.len() == 2 && headings[0].title == "" && headings[0].page == .None
     assert headings[1].page == .Some(0) && headings[1].depth == 1
+}
+
+test "display and composition agree on numeric local page indexes" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Outlines << /First 5 0 R >> >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 40 40] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Title (Second) /Dest [1 /Fit] /Next 6 0 R >>",
+        "<< /Title (Missing) /Dest [2 /Fit] /Next 7 0 R >>",
+        "<< /Title (First) /A << /S /GoTo /D [0 /Fit] >> >>",
+    ]))?
+    defer doc.close()
+    let headings = doc.outline(true)?
+    assert headings[0].page == .Some(1) && headings[1].page == .None && headings[2].page == .Some(0)
+    assert headings == doc.draft()?.source_outline()?
+}
+
+test "a malformed destination tree does not hide a legacy destination" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Dests << /home [3 0 R /Fit] >> /Names << /Dests << /Names [17 18] >> >> /Outlines << /First 4 0 R >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 40 40] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Title (Invalid) /Dest (bad) /Next 5 0 R >>",
+        "<< /Title (Home) /Dest /home >>",
+    ]))?
+    defer doc.close()
+    let headings = doc.outline(true)?
+    assert headings[0].page == .None && headings[1].page == .Some(0)
+}
+
+test "catalog metadata must identify an XML metadata stream" {
+    for tags in ["/Type /EmbeddedFile /Subtype /XML", "/Type /Metadata /Subtype /Image"] {
+        let doc = open(fixture([
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>", EMPTY_TREE,
+            "<< $tags /Length 4 >>\nstream\n<x/>\nendstream",
+        ]))?
+        defer doc.close()
+        assert (try doc.xmp(4)) is .Err(.Malformed { .. })
+    }
 }

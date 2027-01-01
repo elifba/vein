@@ -108,6 +108,13 @@ priv fn read_xmp(data: [u8], mut doc: pdf.Doc, budget: u64) -> Option<str> fails
     let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
     let .Some(id) = strict_doc_entry(data, mut doc, root, "Metadata")? else { return .None }
+    for field in [("Type", "Metadata"), ("Subtype", "XML")] {
+        let (key, name) = field
+        let .Some(value) = strict_doc_entry(data, mut doc, id, key)? else { fail invalid("metadata stream") }
+        if !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), value, name) {
+            fail invalid("metadata stream")
+        }
+    }
     let bytes = doc_stream_bytes(data, mut doc, id, budget)?
     .Some(std.bytes.to_str(bytes.view_of()) catch { _ => fail invalid("invalid UTF-8 metadata") })
 }

@@ -58,33 +58,45 @@ priv fn prune_destinations(mut g: Graph, retained: Set<u64>) fails { Error } {
 priv struct NamedTargets {
     priv legacy: Map<Vec<u8>, pdf.ObjId> = Map.new(),
     priv tree: Map<Vec<u8>, pdf.ObjId> = Map.new(),
-    priv loaded: bool = false,
+    priv read_legacy: bool = false,
+    priv read_tree: bool = false,
+    priv key_bytes: u64 = pdf.MAX_STREAM_DECODE,
     priv remaining: u64 = pdf.MAX_STREAM_DECODE,
 }
 
-priv fn load_targets(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, mut names: NamedTargets) fails { Error } {
-    let remaining = pdf.MAX_STREAM_DECODE
-    if strict_doc_entry(data, mut doc, root, "Dests")? is .Some(dict) {
+priv fn add_target(
+    mut table: Map<Vec<u8>, pdf.ObjId>, key: [u8], value: pdf.ObjId, mut remaining: u64,
+) fails { Error } {
+    if key.len() > remaining { fail limit("destination names") }
+    remaining -= key.len()
+    if table.index_of_slice_opt(key).is_some() { fail invalid("duplicate destination") }
+    table.insert(key.to_vec(), value)
+}
+
+// Load each namespace on first use and publish the index only after a complete read.
+priv fn load_targets(
+    data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, mut names: NamedTargets, legacy: bool,
+) fails { Error } {
+    let table: Map<Vec<u8>, pdf.ObjId> = Map.new()
+    if legacy {
+        names.read_legacy = true
+        let .Some(dict) = strict_doc_entry(data, mut doc, root, "Dests")? else { return }
         let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else { fail invalid("destination dictionary") }
         if len > 65_536 { fail limit("named destinations") }
         for i in 0..len.to_u64() {
             let entry = doc.arena.entries()[start.to_u64() + i]
-            let key = span_bytes(data, doc, entry.key)
-            if key.len() > remaining { fail limit("destination names") }
-            remaining -= key.len()
-            if names.legacy.index_of_slice_opt(key).is_some() { fail invalid("duplicate destination") }
-            names.legacy.insert(key.to_vec(), entry.val)
+            add_target(mut table, span_bytes(data, doc, entry.key), entry.val, mut names.key_bytes)?
         }
-    }
-    let (pairs, _) = doc_name_pairs(data, mut doc, "Dests", 65_536)?
-    for pair in pairs {
-        let (id, value) = pair
-        let .Str(span) = pdf.arena_get(doc.arena, id) else { fail invalid("destination key") }
-        let key = span_bytes(data, doc, span)
-        if key.len() > remaining { fail limit("destination names") }
-        remaining -= key.len()
-        if names.tree.index_of_slice_opt(key).is_some() { fail invalid("duplicate destination") }
-        names.tree.insert(key.to_vec(), value)
+        names.legacy = move table
+    } else {
+        names.read_tree = true
+        let (pairs, _) = doc_name_pairs(data, mut doc, "Dests", 65_536)?
+        for pair in pairs {
+            let (id, value) = pair
+            let .Str(span) = pdf.arena_get(doc.arena, id) else { fail invalid("destination key") }
+            add_target(mut table, span_bytes(data, doc, span), value, mut names.key_bytes)?
+        }
+        names.tree = move table
     }
 }
 
@@ -98,7 +110,8 @@ priv fn target_ref(
 }
 
 priv fn heading_page(
-    data: [u8], mut doc: pdf.Doc, node: pdf.ObjId, pages: Map<u32, i64>, root: pdf.ObjId, mut names: NamedTargets,
+    data: [u8], mut doc: pdf.Doc, node: pdf.ObjId, pages: Map<u32, i64>,
+    root: pdf.ObjId, mut names: NamedTargets, tolerant: bool,
 ) -> Option<i64> fails { Error } {
     let dest = strict_doc_entry(data, mut doc, node, "Dest")?
     if strict_doc_entry(data, mut doc, node, "A")? is .Some(action) {
@@ -112,15 +125,9 @@ priv fn heading_page(
     let .Some(id) = dest else { return .None }
     let target = pdf.arena_get(doc.arena, id)
     if target is .Name(_) || target is .Str(_) {
-        if !names.loaded {
-            names.loaded = true
-            load_targets(data, mut doc, root, mut names) catch {
-                e => {
-                    names = NamedTargets { loaded: true }
-                    fail move e
-                }
-            }
-        }
+        let legacy = target is .Name(_)
+        let loaded = if legacy { names.read_legacy } else { names.read_tree }
+        if !loaded { load_targets(data, mut doc, root, mut names, legacy)? }
         let ref: Option<pdf.ObjId> = match target {
             .Name(span) => target_ref(names.legacy, span_bytes(data, doc, span), mut names.remaining)?,
             .Str(span) => target_ref(names.tree, span_bytes(data, doc, span), mut names.remaining)?,
@@ -137,7 +144,11 @@ priv fn heading_page(
     let .Array { start, len } = target else { fail invalid("outline destination") }
     if len < 2 { fail invalid("outline destination") }
     let ref = doc.arena.items()[start.to_u64()]
-    let .Ref { num, .. } = pdf.arena_get(doc.arena, ref) else { fail invalid("outline page reference") }
+    let first = pdf.arena_get(doc.arena, ref)
+    if tolerant && first is .Int(index) {
+        return if index >= 0 && index.to_u64() < pages.len() { .Some(index) } else { .None }
+    }
+    let .Ref { num, .. } = first else { fail invalid("outline page reference") }
     let page = pdf.resolve_obj(data, mut doc, ref) catch { e => fail failure(e, .None) }
     if !(pdf.arena_get(doc.arena, page) is .Dict { .. }) { fail invalid("outline page") }
     let .Some(index) = pages.get_cloned(num) else { fail invalid("unknown outline page") }
@@ -154,10 +165,11 @@ priv fn heading_title(data: [u8], mut doc: pdf.Doc, node: pdf.ObjId, mut remaini
 }
 
 priv fn read_headings(
-    data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo], tolerant: bool,
+    data: [u8], mut doc: pdf.Doc, index: [pdf.PageInfo], tolerant: bool, max_entries: Option<u64>,
 ) -> Vec<Heading> fails { Error } {
     let .Some((num, _)) = doc.root_ref else { fail invalid("missing catalog") }
     let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    if max_entries is .Some(0) { return [] }
     let .Some(tree) = strict_doc_entry(data, mut doc, root, "Outlines")? else { return [] }
     if !(pdf.arena_get(doc.arena, tree) is .Dict { .. }) { fail invalid("outline root") }
     let pages: Map<u32, i64> = Map.with_capacity(index.len())
@@ -177,13 +189,14 @@ priv fn read_headings(
                 ""
             }
         }
-        let page: Option<i64> = heading_page(data, mut doc, node, pages, root, mut names) catch {
+        let page: Option<i64> = heading_page(data, mut doc, node, pages, root, mut names, tolerant) catch {
             e => {
                 if !tolerant || !(e is .Malformed { .. }) { fail move e }
                 .None
             }
         }
         out.push(Heading { title: move title, page, depth })
+        if max_entries is .Some(count) && out.len() >= count { break }
         todo.push((strict_doc_entry(data, mut doc, node, "Next")?, depth))
         todo.push((strict_doc_entry(data, mut doc, node, "First")?, depth + 1))
     }
@@ -191,11 +204,14 @@ priv fn read_headings(
 }
 
 /// Tolerant reads retain children of malformed titles or targets. Cycles and limits still fail.
-pub fn Document.outline(doc: Document, tolerant: bool = false) -> Vec<Heading> fails { Error } {
+/// With max_entries, read only the requested prefix in preorder.
+pub fn Document.outline(
+    doc: Document, tolerant: bool = false, max_entries: Option<u64> = .None,
+) -> Vec<Heading> fails { Error } {
     let data = doc.bytes()
     let index = doc.index.view_of()
     let result = doc.cache.with(|mut cache: DocCache| -> Result<Vec<Heading>, Error> {
-        try read_headings(data, mut cache.doc, index, tolerant)
+        try read_headings(data, mut cache.doc, index, tolerant, max_entries)
     })
     match move result {
         .Ok(headings) => move headings,
