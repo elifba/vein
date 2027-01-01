@@ -1,7 +1,7 @@
-# Vein
+# Goya
 
-Vein contains general-purpose Blood libraries. Use the `x` namespace for extra libraries. Each package owns its API,
-tests and dependencies. Keep application policy and host I/O in the caller.
+Goya contains PDF, image, SVG, and print libraries for Blood. Use the `goya` root namespace for packages (for example,
+`goya.pdf`). Each package owns its API, tests and dependencies. Keep application policy and host I/O in the caller.
 
 ## Blood
 
@@ -43,10 +43,10 @@ tests and dependencies. Keep application policy and host I/O in the caller.
 
 ## PDF
 
-- Follow the applicable PDF standard. Use the official `pdf` reader. Keep the content interpreter and writer in Vein.
+- Follow the applicable PDF standard. Use the official `pdf` reader. Keep the content interpreter and writer in Goya.
   Toji owns prepared document semantics, including manifests, baselines and preview invalidation.
 - Only the official reader selects xref entries, generations, offsets and trailer revisions. Do not parse them again in
-  Vein. The approved copy in `pdf/vendor/blood` covers content tokens and their tests only.
+  Goya. The approved copy in `pdf/vendor/blood` covers content tokens and their tests only.
 - Preserve the exact input on a no-op. On an edit, protect original operands and live data, omit unreachable objects,
   compress changed streams losslessly and validate the result. Use one writer. Never silently repair input.
 - Bound work on untrusted data. Keep page counts independent of content decoding. Test ordinary PDFs as well as Toji

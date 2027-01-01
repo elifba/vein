@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv fn inherited(g: Graph, page: u64, key: str) -> u64 fails { Error } {
     let current = page

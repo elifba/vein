@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 /// Effective graphics state at the start of marked content.
 @derive(Copy)

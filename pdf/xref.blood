@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 // shortcut: Blood 0.0.28 caches nulls only inside the xref. Use live refs when pkg/pdf exposes them.
 priv fn object_ids(data: [u8], mut doc: pdf.Doc) -> Vec<pdf.ObjId> fails { pdf.Error } {

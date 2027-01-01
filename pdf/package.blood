@@ -1,5 +1,5 @@
 Package {
-    name: "x.pdf"
+    name: "goya.pdf"
     src: "."
     caps: []
     deps: [Dep { name: "pdf", source: .Blood }]

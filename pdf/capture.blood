@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv struct Ink {
     priv style: PathStyle = PathStyle {

@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 pub struct Drawing {
     pub bounds: Rect,

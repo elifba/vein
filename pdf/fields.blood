@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv struct FieldSelection {
     priv copies: Map<u64, Vec<u64>> = Map.new(),

@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 // Node zero is PDF null. Every reference to the same indirect object has one index.
 // The writer assigns output numbers only to nodes reachable after editing.

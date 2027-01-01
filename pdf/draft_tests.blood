@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv fn linked(commands: str = "q /Frame Do Q") -> std.bytes.Bytes {
     fixture([
@@ -998,7 +998,7 @@ test "editing a nested Form preserves the outer Form compressed stream bytes" {
         outer_cmds.push("q 0 G 1 w $x $y m ${x + 15} ${y + 10} l ${x + 18} ${y + 12} ${x + 25} ${y + 18} ${x + 30} ${y + 22} c S Q\n")
     }
     outer_cmds.push("/Inner Do\n")
-    // Level 9 produces different bytes than Vein's level 1 writer.
+    // Level 9 produces different bytes than Goya's level 1 writer.
     let outer_z = std.compress.deflate.deflate_zlib_level(outer_cmds, 9)
     let input = fixture_bytes([
         str_bytes(CATALOG),

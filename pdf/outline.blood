@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 /// Preorder, with depth zero for top-level headings. None denotes a grouping heading.
 @derive(Eq, Show)

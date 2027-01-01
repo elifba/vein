@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 @derive(Copy, Eq, Show)
 pub struct Version {

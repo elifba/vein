@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 /// Number pages without a source label by their final position when requested.
 pub fn new(numbered: bool = false) -> Draft {

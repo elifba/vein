@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 /// Normalized corners in default user space, before rotation.
 @derive(Copy, Eq, Show)

@@ -1,15 +1,15 @@
-# Vein
+# Goya
 
-Vein contains general-purpose libraries for [Blood](https://github.com/anomalyco/blood).
+Goya contains PDF, image, SVG, and print libraries for [Blood](https://github.com/anomalyco/blood).
 
 ## Read PDF page sizes
 
-The [`x.pdf` package](pdf/) reads page geometry from an owned byte buffer. It checks the page tree at open and resolves
-geometry on demand. A size query leaves page content streams encoded.
+The [`goya.pdf` package](pdf/) reads page geometry from an owned byte buffer. It checks the page tree at open and
+resolves geometry on demand. A size query leaves page content streams encoded.
 
 ```blood
-pub fn last_size(move bytes: std.bytes.Bytes) -> x.pdf.Size fails { x.pdf.Error } {
-    let doc = x.pdf.open(move bytes)?
+pub fn last_size(move bytes: std.bytes.Bytes) -> goya.pdf.Size fails { goya.pdf.Error } {
+    let doc = goya.pdf.open(move bytes)?
     defer doc.close()
     doc.pages().last()?.visible_size()
 }
@@ -28,15 +28,15 @@ Start an independent draft with `doc.draft()?` or select pages in output order. 
 path on the second copy of page B in a two-page input. It requires the last painted path to have a stroke.
 
 ```blood
-pub fn mark_copy(move input: std.bytes.Bytes) -> std.bytes.Bytes fails { x.pdf.Error } {
-    let doc = x.pdf.open(move input)?
+pub fn mark_copy(move input: std.bytes.Bytes) -> std.bytes.Bytes fails { goya.pdf.Error } {
+    let doc = goya.pdf.open(move input)?
     defer doc.close()
     let draft = doc.select([1, 0, 1])?
     let pages = draft.pages()
     let page = pages.last()?
     let target = page.paths()?.last()?
-    let red = x.pdf.RGB { red: 255, green: 0, blue: 0 }
-    let change = x.pdf.Paint.stroke_color(target, red)?
+    let red = goya.pdf.RGB { red: 255, green: 0, blue: 0 }
+    let change = goya.pdf.Paint.stroke_color(target, red)?
     page.apply([move change])?
     let result = draft.finish()?
     result.into_bytes()
@@ -55,23 +55,23 @@ on changes.
 
 ## Combine pages and create a drawing
 
-`x.pdf.new()` starts an empty PDF 1.7 draft. This example imports two pages, adds a divider and bookmarks it. Both
+`goya.pdf.new()` starts an empty PDF 1.7 draft. This example imports two pages, adds a divider and bookmarks it. Both
 inputs can close after the import. The output owns the bytes that it needs.
 
 ```blood
-pub fn combine(left: x.pdf.Document, right: x.pdf.Document) -> x.pdf.Document fails { x.pdf.Error } {
-    let draft = x.pdf.new()
+pub fn combine(left: goya.pdf.Document, right: goya.pdf.Document) -> goya.pdf.Document fails { goya.pdf.Error } {
+    let draft = goya.pdf.new()
     let ink = std.bytes.Bytes.new()
     ink.push_str("0 0 1 rg 0 0 80 4 re f")
-    let box = x.pdf.Rect { x0: 0.0, y0: 0.0, x1: 80.0, y1: 4.0 }
-    let bar = draft.add_form(x.pdf.Drawing { bounds: box, commands: move ink })?
+    let box = goya.pdf.Rect { x0: 0.0, y0: 0.0, x1: 80.0, y1: 4.0 }
+    let bar = draft.add_form(goya.pdf.Drawing { bounds: box, commands: move ink })?
     let pages = draft.pages()
     let _ = pages.append(left, -1)?
     let _ = pages.append(right, 0)?
-    let divider = pages.add_blank(x.pdf.Size { width: 595.0, height: 842.0 })?
-    divider.place(bar, x.pdf.Matrix { e: 48.0, f: 720.0 })?
+    let divider = pages.add_blank(goya.pdf.Size { width: 595.0, height: 842.0 })?
+    divider.place(bar, goya.pdf.Matrix { e: 48.0, f: 720.0 })?
     draft.set_title("Practice sheets")?
-    draft.set_outline([x.pdf.Heading { title: "Divider", page: .Some(-1) }])?
+    draft.set_outline([goya.pdf.Heading { title: "Divider", page: .Some(-1) }])?
     draft.finish()?
 }
 ```

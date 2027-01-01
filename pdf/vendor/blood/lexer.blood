@@ -1,5 +1,5 @@
 /// Zero-copy PDF 1.4-1.7 tokenizer and string/name escape decoders.
-namespace x.pdf
+namespace goya.pdf
 
 // 0 = regular, 1 = PDF whitespace (NUL HT LF FF CR SP), 2 = delimiter
 priv const CHAR_CLASS: [u8; 256] = [

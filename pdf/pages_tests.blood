@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 // Object numbers start at 1. Compute offsets from the actual bytes of each case.
 priv fn fixture(objects: [str], trailer: str = "", prefix: str = "") -> std.bytes.Bytes {

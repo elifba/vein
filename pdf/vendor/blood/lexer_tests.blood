@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv const PDF_WHITESPACE: [u8; 6] = [0, 9, 10, 12, 13, 32]
 priv const PDF_DELIMITERS: [u8; 10] = ['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']

@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 test "extend keeps links in their own instance after interleaving" {
     let source = open(linked())?

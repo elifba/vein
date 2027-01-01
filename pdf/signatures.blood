@@ -1,4 +1,4 @@
-namespace x.pdf
+namespace goya.pdf
 
 priv const MAX_FIELD_VISITS: u64 = 65_536
 
