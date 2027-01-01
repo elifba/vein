@@ -108,3 +108,118 @@ pub fn Document.into_bytes(move doc: Document) -> std.bytes.Bytes {
 pub fn Document.close(move doc: Document) {
     let _ = doc.into_bytes()
 }
+
+priv fn doc_name_pairs(
+    data: [u8], mut doc: pdf.Doc, kind: [u8], budget: u64,
+) -> (Vec<(pdf.ObjId, pdf.ObjId)>, u64) fails { Error } {
+    let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
+    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
+    let .Some(names) = strict_doc_entry(data, mut doc, root, "Names")? else { return ([], 0) }
+    if !(pdf.arena_get(doc.arena, names) is .Dict { .. }) { fail invalid("catalog name dictionary") }
+    let .Some(tree) = strict_doc_entry(data, mut doc, names, kind)? else { return ([], 0) }
+    if budget == 0 { fail limit("name tree") }
+    let entries: Vec<(pdf.ObjId, pdf.ObjId)> = []
+    let pending: Vec<(pdf.ObjId, u64)> = [(tree, 0)]
+    let seen: Set<pdf.ObjId> = Set.new()
+    let remaining = budget - 1
+    while pending.try_pop() is .Some((node, depth)) {
+        if depth > 32 { fail limit("name tree depth") }
+        if !seen.insert(node) { fail invalid("repeated name tree node") }
+        if !(pdf.arena_get(doc.arena, node) is .Dict { .. }) { fail invalid("name tree") }
+        let list = strict_doc_entry(data, mut doc, node, "Names")?
+        if strict_doc_entry(data, mut doc, node, "Kids")? is .Some(kids) {
+            if list is .Some(_) { fail invalid("name tree node has both Kids and Names") }
+            let .Array { start, len } = pdf.arena_get(doc.arena, kids) else { fail invalid("name tree children") }
+            if len.to_u64() > remaining { fail limit("name tree") }
+            remaining -= len.to_u64()
+            for i in 0..len.to_u64() {
+                let child = doc.arena.items()[start.to_u64() + len.to_u64() - i - 1]
+                let id = pdf.resolve_obj(data, mut doc, child) catch { e => fail failure(e, .None) }
+                pending.push((id, depth + 1))
+            }
+            continue
+        }
+        let .Some(id) = list else { fail invalid("name tree pairs") }
+        let .Array { start, len } = pdf.arena_get(doc.arena, id) else { fail invalid("name tree pairs") }
+        if len % 2 != 0 { fail invalid("name tree pairs") }
+        let count = len.to_u64() / 2
+        if count > remaining { fail limit("name tree") }
+        remaining -= count
+        for i in 0..count {
+            let at = start.to_u64() + i * 2
+            let key_ref = doc.arena.items()[at]
+            let value_ref = doc.arena.items()[at + 1]
+            let key_id = pdf.resolve_obj(data, mut doc, key_ref) catch { e => fail failure(e, .None) }
+            entries.push((key_id, value_ref))
+        }
+    }
+    (move entries, budget - remaining)
+}
+
+priv fn doc_stream_bytes(
+    data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, budget: u64,
+) -> Vec<u8> fails { Error } {
+    let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, stream_id) else {
+        fail invalid("expected a stream")
+    }
+    if strict_doc_entry(data, mut doc, dict, "F")? is .Some(_) {
+        fail unsupported("external stream data")
+    }
+    let raw = data[data_start..data_start + data_len]
+    let filter_opt = strict_doc_entry(data, mut doc, dict, "Filter")?
+    let parms_opt = strict_doc_entry(data, mut doc, dict, "DecodeParms")?
+    let (filter_id, parm_id): (Option<pdf.ObjId>, Option<pdf.ObjId>) = match filter_opt {
+        .None => (.None, .None),
+        .Some(fid) => match pdf.arena_get(doc.arena, fid) {
+            .Array { len: 0, .. } => (.None, .None),
+            .Array { start: fs, len: 1 } => {
+                let item = doc.arena.items()[fs.to_u64()]
+                let r = pdf.resolve_obj(data, mut doc, item) catch { e => fail failure(e, .None) }
+                let p: Option<pdf.ObjId> = match parms_opt {
+                    .None => .None,
+                    .Some(pid) => match pdf.arena_get(doc.arena, pid) {
+                        .Array { len: 0, .. } => .None,
+                        .Array { start: ps, len: 1 } => {
+                            let pitem = doc.arena.items()[ps.to_u64()]
+                            let pr = pdf.resolve_obj(data, mut doc, pitem) catch { e => fail failure(e, .None) }
+                            if pdf.arena_get(doc.arena, pr) is .Null { .None } else { .Some(pr) }
+                        },
+                        .Array { .. } => fail invalid("invalid DecodeParms"),
+                        _ => .Some(pid),
+                    },
+                }
+                (.Some(r), p)
+            },
+            .Array { .. } => fail unsupported("stream filter or predictor"),
+            _ => (.Some(fid), parms_opt),
+        },
+    }
+    match filter_id {
+        .None => {
+            if raw.len() > budget { fail limit("decoded bytes") }
+            raw.to_vec()
+        },
+        .Some(fid) => {
+            let objstm = doc.objstm_pool.view_of()
+            if pdf.obj_is_name(data, doc.arena, objstm, fid, "ASCIIHexDecode") ||
+                pdf.obj_is_name(data, doc.arena, objstm, fid, "AHx") {
+                return pdf.decode_stream_with_dict(data, doc.arena, objstm, dict, raw, budget) catch {
+                    e => fail failure(e, .None)
+                }
+            }
+            if !pdf.obj_is_name(data, doc.arena, objstm, fid, "FlateDecode") &&
+                !pdf.obj_is_name(data, doc.arena, objstm, fid, "Fl") {
+                fail unsupported("stream filter or predictor")
+            }
+            if parm_id is .Some(pid) {
+                if !(pdf.arena_get(doc.arena, pid) is .Dict { .. }) { fail invalid("invalid DecodeParms") }
+                if strict_doc_entry(data, mut doc, pid, "Predictor")? is .Some(pred) {
+                    if !(pdf.arena_get(doc.arena, pred) is .Int(1)) {
+                        fail unsupported("stream filter or predictor")
+                    }
+                }
+            }
+            inflate_flate(raw, budget)?
+        },
+    }
+}

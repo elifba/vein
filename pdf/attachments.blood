@@ -20,57 +20,22 @@ pub struct EditAttachments {
 priv const MAX_FILE_VISITS: u64 = 65_536
 
 priv fn file_nodes(data: [u8], mut doc: pdf.Doc, budget: u64) -> (Vec<FileEntry>, u64) fails { Error } {
-    let .Some((num, _)) = doc.root_ref else { fail failure(.InvalidTrailer, .None) }
-    let root = pdf.get_obj(data, mut doc, num) catch { e => fail failure(e, .None) }
-    let .Some(names) = strict_doc_entry(data, mut doc, root, "Names")? else { return ([], 0) }
-    if !(pdf.arena_get(doc.arena, names) is .Dict { .. }) { fail invalid("catalog name dictionary") }
-    let .Some(tree) = strict_doc_entry(data, mut doc, names, "EmbeddedFiles")? else { return ([], 0) }
-    if budget == 0 { fail limit("embedded file tree") }
+    let (pairs, visits) = doc_name_pairs(data, mut doc, "EmbeddedFiles", budget)?
     let entries: Vec<FileEntry> = []
-    let pending: Vec<(pdf.ObjId, u64)> = [(tree, 0)]
-    let seen: Set<pdf.ObjId> = Set.new()
-    let remaining = budget - 1
-    while pending.try_pop() is .Some((node, depth)) {
-        if depth > 32 { fail limit("embedded file tree depth") }
-        if !seen.insert(node) { fail invalid("repeated embedded file node") }
-        if !(pdf.arena_get(doc.arena, node) is .Dict { .. }) { fail invalid("embedded file tree") }
-        let list = strict_doc_entry(data, mut doc, node, "Names")?
-        if strict_doc_entry(data, mut doc, node, "Kids")? is .Some(kids) {
-            if list is .Some(_) { fail invalid("embedded file node has both Kids and Names") }
-            let .Array { start, len } = pdf.arena_get(doc.arena, kids) else { fail invalid("embedded file children") }
-            if len.to_u64() > remaining { fail limit("embedded file tree") }
-            remaining -= len.to_u64()
-            for i in 0..len.to_u64() {
-                let child = doc.arena.items()[start.to_u64() + len.to_u64() - i - 1]
-                let id = pdf.resolve_obj(data, mut doc, child) catch { e => fail failure(e, .None) }
-                pending.push((id, depth + 1))
-            }
-            continue
+    for pair in pairs {
+        let (key_id, spec_ref) = pair
+        let .Str(span) = pdf.arena_get(doc.arena, key_id) else { fail invalid("embedded file name") }
+        let key = std.bytes.to_str_ascii(span_bytes(data, doc, span)) catch {
+            _ => fail unsupported("non-ASCII embedded file key")
         }
-        let .Some(id) = list else { fail invalid("embedded file pairs") }
-        let .Array { start, len } = pdf.arena_get(doc.arena, id) else { fail invalid("embedded file pairs") }
-        if len % 2 != 0 { fail invalid("embedded file pairs") }
-        let count = len.to_u64() / 2
-        if count > remaining { fail limit("embedded file tree") }
-        remaining -= count
-        for i in 0..count {
-            let at = start.to_u64() + i * 2
-            let key_ref = doc.arena.items()[at]
-            let spec_ref = doc.arena.items()[at + 1]
-            let key_id = pdf.resolve_obj(data, mut doc, key_ref) catch { e => fail failure(e, .None) }
-            let .Str(span) = pdf.arena_get(doc.arena, key_id) else { fail invalid("embedded file name") }
-            let key = std.bytes.to_str_ascii(span_bytes(data, doc, span)) catch {
-                _ => fail unsupported("non-ASCII embedded file key")
-            }
-            if entries.len() > 0 && key <= entries[entries.len() - 1].key {
-                fail invalid("duplicate or unordered embedded file keys")
-            }
-            let spec = pdf.resolve_obj(data, mut doc, spec_ref) catch { e => fail failure(e, .None) }
-            if !(pdf.arena_get(doc.arena, spec) is .Dict { .. }) { fail invalid("embedded file specification") }
-            entries.push(FileEntry { key: move key, spec })
+        if entries.len() > 0 && key <= entries[entries.len() - 1].key {
+            fail invalid("duplicate or unordered embedded file keys")
         }
+        let spec = pdf.resolve_obj(data, mut doc, spec_ref) catch { e => fail failure(e, .None) }
+        if !(pdf.arena_get(doc.arena, spec) is .Dict { .. }) { fail invalid("embedded file specification") }
+        entries.push(FileEntry { key: move key, spec })
     }
-    (move entries, budget - remaining)
+    (move entries, visits)
 }
 
 pub fn Document.attachments(
@@ -183,69 +148,7 @@ pub fn Attachments.info(files: Attachments, name: str) -> EmbeddedFile fails { E
 
 priv fn doc_read_attachment(data: [u8], mut doc: pdf.Doc, spec: pdf.ObjId, budget: u64) -> Vec<u8> fails { Error } {
     let (stream_id, _) = doc_stream(data, mut doc, spec)?
-    let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, stream_id) else {
-        fail invalid("embedded file stream")
-    }
-    if strict_doc_entry(data, mut doc, dict, "F")? is .Some(_) {
-        fail unsupported("external stream data")
-    }
-    let raw = data[data_start..data_start + data_len]
-    let filter_opt = strict_doc_entry(data, mut doc, dict, "Filter")?
-    let parms_opt = strict_doc_entry(data, mut doc, dict, "DecodeParms")?
-    let (filter_id, parm_id): (Option<pdf.ObjId>, Option<pdf.ObjId>) = match filter_opt {
-        .None => (.None, .None),
-        .Some(fid) => match pdf.arena_get(doc.arena, fid) {
-            .Array { len: 0, .. } => (.None, .None),
-            .Array { start: fs, len: 1 } => {
-                let item = doc.arena.items()[fs.to_u64()]
-                let r = pdf.resolve_obj(data, mut doc, item) catch { e => fail failure(e, .None) }
-                let p: Option<pdf.ObjId> = match parms_opt {
-                    .None => .None,
-                    .Some(pid) => match pdf.arena_get(doc.arena, pid) {
-                        .Array { len: 0, .. } => .None,
-                        .Array { start: ps, len: 1 } => {
-                            let pitem = doc.arena.items()[ps.to_u64()]
-                            let pr = pdf.resolve_obj(data, mut doc, pitem) catch { e => fail failure(e, .None) }
-                            if pdf.arena_get(doc.arena, pr) is .Null { .None } else { .Some(pr) }
-                        },
-                        .Array { .. } => fail invalid("invalid DecodeParms"),
-                        _ => .Some(pid),
-                    },
-                }
-                (.Some(r), p)
-            },
-            .Array { .. } => fail unsupported("stream filter or predictor"),
-            _ => (.Some(fid), parms_opt),
-        },
-    }
-    match filter_id {
-        .None => {
-            if raw.len() > budget { fail limit("decoded bytes") }
-            raw.to_vec()
-        },
-        .Some(fid) => {
-            let objstm = doc.objstm_pool.view_of()
-            if pdf.obj_is_name(data, doc.arena, objstm, fid, "ASCIIHexDecode") ||
-                pdf.obj_is_name(data, doc.arena, objstm, fid, "AHx") {
-                return pdf.decode_stream_with_dict(data, doc.arena, objstm, dict, raw, budget) catch {
-                    e => fail failure(e, .None)
-                }
-            }
-            if !pdf.obj_is_name(data, doc.arena, objstm, fid, "FlateDecode") &&
-                !pdf.obj_is_name(data, doc.arena, objstm, fid, "Fl") {
-                fail unsupported("stream filter or predictor")
-            }
-            if parm_id is .Some(pid) {
-                if !(pdf.arena_get(doc.arena, pid) is .Dict { .. }) { fail invalid("invalid DecodeParms") }
-                if strict_doc_entry(data, mut doc, pid, "Predictor")? is .Some(pred) {
-                    if !(pdf.arena_get(doc.arena, pred) is .Int(1)) {
-                        fail unsupported("stream filter or predictor")
-                    }
-                }
-            }
-            inflate_flate(raw, budget)?
-        },
-    }
+    doc_stream_bytes(data, mut doc, stream_id, budget)?
 }
 
 pub fn Attachments.names(files: Attachments) -> Vec<str> {

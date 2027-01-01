@@ -229,3 +229,49 @@ test "local headings and links resolve the source name tree before merging" {
     let second = items(g, lookup(g, g.leaves[1], "Annots"))?[0]
     assert items(g, lookup(g, second, "Dest"))?[0] == g.leaves[0]
 }
+
+test "read Info and bounded XMP independently" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>", EMPTY_TREE,
+        "<< /Type /Metadata /Subtype /XML /Length 4 >>\nstream\n<x/>\nendstream",
+        "<< /Author (Test) >>",
+    ], "/Info 4 0 R"))?
+    defer doc.close()
+    assert doc.title()? == .None
+    assert doc.author()? == .Some("Test")
+    assert (try doc.xmp(3)) is .Err(.Limit { .. })
+    assert doc.xmp(4)? == .Some("<x/>")
+}
+
+test "outline resolves PDF names and strings in their respective destination dictionaries" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Dests << /home [3 0 R /Fit] >> /Names << /Dests << /Kids [6 0 R] >> >> /Outlines << /First 4 0 R >> >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 7 0 R] /MediaBox [0 0 40 40] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Title (A) /First 5 0 R /A << /S /GoTo /D (home) >> >>",
+        "<< /Title (B) /Dest /home /Next 8 0 R >>",
+        "<< /Names [(home) << /D [7 0 R /Fit] >>] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Title (C) /Dest (missing) >>",
+    ]))?
+    defer doc.close()
+    let list = doc.outline()?
+    assert list.len() == 3 && list[0].page == .Some(1)
+    assert list[1].depth == 1 && list[1].page == .Some(0)
+    assert list[2].page == .None
+}
+
+test "tolerant navigation keeps children of invalid titles and targets" {
+    let doc = open(fixture([
+        "<< /Type /Catalog /Pages 2 0 R /Outlines << /First 4 0 R >> >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 40 40] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /First 5 0 R /Dest 17 >>",
+        "<< /Title (Valid) /Dest [3 0 R /Fit] >>",
+    ]))?
+    defer doc.close()
+    assert (try doc.outline()) is .Err(.Malformed { .. })
+    let headings = doc.outline(true)?
+    assert headings.len() == 2 && headings[0].title == "" && headings[0].page == .None
+    assert headings[1].page == .Some(0) && headings[1].depth == 1
+}
